@@ -55,15 +55,16 @@ type Document = { uri: Uri; version: number; text: string };
 type Extension = { activate(context: { subscriptions: Disposable[] }): { extendMarkdownIt(md: MarkdownIt): MarkdownIt } };
 
 // 从 package.json 的 main 加载生产构建，只替换宿主 API 和网络。
-const load = compileFunction(readFileSync(require.resolve(process.cwd()), "utf8"), ["require", "module", "exports"]);
+const entry = require.resolve(process.cwd());
+const manifest = process.env.npm_package_json ?? require("node:module").findPackageJSON(".", entry);
+const defaults = JSON.parse(readFileSync(manifest, "utf8")).contributes.configuration.properties;
+const load = compileFunction(readFileSync(entry, "utf8"), ["require", "module", "exports"]);
 
 function preview(t: TestContext, automatic = true) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const subscriptions: Disposable[] = [];
   const commands = new Map<string, () => Promise<void>>();
-  const settings = new Map<string, unknown>([
-    ["source", "google"], ["targetLanguage", "zh-CN"], ["automatic", automatic],
-  ]);
+  const settings = new Map<string, unknown>([["automatic", automatic]]);
   const tabs = new EventEmitter<void>();
   const edits = new EventEmitter<{ document: Document }>();
   const closed = new EventEmitter<Document>();
@@ -133,7 +134,10 @@ function preview(t: TestContext, automatic = true) {
       isTrusted: true, textDocuments: documents,
       getConfiguration: () => ({
         get: (key: string) => settings.get(key),
-        inspect: (key: string) => ({ globalValue: settings.get(key) }),
+        inspect: (key: string) => ({
+          globalValue: settings.get(key),
+          defaultValue: defaults[`translationReview.${key}`].default,
+        }),
       }),
       openTextDocument: async (uri: Uri) => documents.find(document => document.uri === uri),
       onDidOpenTextDocument: new EventEmitter<Document>().event,
@@ -201,6 +205,40 @@ function preview(t: TestContext, automatic = true) {
     },
   };
 }
+
+test("未设置翻译源时直接使用 Google，显式选择 AI 后不回退到 Google", async t => {
+  const app = preview(t);
+  const document = app.open("Hello world");
+  await app.settle();
+  assert.deepEqual(app.sent, ["Hello world"]);
+  assert.match(app.render(document), /译文 Hello world/);
+  app.configure("source", "ai");
+  await app.settle();
+  assert.match(app.errors[0], /OpenAI API key/);
+  assert.deepEqual(app.sent, ["Hello world"]);
+});
+
+test("切到 AI 时使用新版默认模型，并保留用户指定的模型", async t => {
+  const app = preview(t);
+  const models: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    models.push(body.model);
+    const { segments } = JSON.parse(body.messages[1].content);
+    const content = JSON.stringify({ segments: [{ id: segments[0].id, text: "你好，世界" }] });
+    return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] });
+  });
+  app.configure("source", "ai");
+  app.configure("apiKey", "test-key");
+  const document = app.open("Hello world");
+  await app.settle();
+  assert.deepEqual(models, ["gpt-6-luna"]);
+  assert.match(app.render(document), /你好，世界/);
+  app.configure("model", "custom-model");
+  await app.settle();
+  assert.deepEqual(models, ["gpt-6-luna", "custom-model"]);
+  assert.deepEqual(app.errors, []);
+});
 
 test("启用和停用命令可重复执行，停用后清空所有译文", async t => {
   const app = preview(t, false);

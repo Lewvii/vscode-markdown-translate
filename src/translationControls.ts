@@ -9,16 +9,16 @@ type LanguagePick = vscode.QuickPickItem & { code: string };
 const customLanguageCode = "__custom__";
 const translationSources: readonly SourcePick[] = [
   {
-    source: "ai",
-    label: "AI Provider",
-    description: "ai · Use the configured API and model",
-    detail: "Open Settings to configure the endpoint, model, and API key together.",
-  },
-  {
     source: "google",
     label: "Google Translate",
     description: "google · No API key required",
     detail: "Unofficial online service. Source text is sent to Google. The service may be rate-limited or unavailable. Translation sources will not switch automatically.",
+  },
+  {
+    source: "ai",
+    label: "AI Provider",
+    description: "ai · Use the configured API and model",
+    detail: "Open Settings to configure the endpoint, model, and API key together.",
   },
 ];
 
@@ -83,7 +83,7 @@ export function registerTranslationControls(context: vscode.ExtensionContext, au
         translationSources.map((source) => ({ ...source, picked: source.source === current })),
         {
           title: "Select translation source",
-          placeHolder: "AI uses your configured API. Google is an unofficial online service with no API key required.",
+          placeHolder: "Google Translate uses an unofficial service without an API key. AI uses your configured API.",
           matchOnDescription: true,
           matchOnDetail: true,
         },

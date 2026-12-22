@@ -8,19 +8,19 @@
 
 需要 VS Code 1.95 或更高版本，并在受信任的工作区中使用。
 
-**自动翻译默认开启。** 打开预览前，先确认文档可以发给所选服务。扩展会处理整篇文档中符合条件的文字，包括屏幕外的段落和可见的 Front Matter 表格。AI 服务可能收费。
+**默认开启自动翻译，使用 Google Translate，无需密钥。** 打开预览前，先确认文档可以发给 Google 或你选择的其他服务。扩展会处理整篇文档中符合条件的文字，包括屏幕外的段落和可见的 Front Matter 表格。AI 服务可能收费。
 
 1. 在扩展视图搜索 `Roland.markdown-preview-translate` 并安装。也可以运行 `Extensions: Install from VSIX...` 安装本地 `.vsix`。
-2. 打开 Markdown 源文件，在命令面板运行 `MarkDown Preview Translate: Select Translation Source`，选择下表中的服务。
+2. 打开 Markdown 源文件。首次使用可直接用 Google 翻译。需要切换服务时，运行 `MarkDown Preview Translate: Select Translation Source`。
 3. 点击状态栏中的语言名，按英文名称搜索目标语言。默认为简体中文 `Chinese (Simplified)`。
 4. 运行 `Markdown: Open Preview`，或使用内置的 `Markdown Preview` 编辑器。并排打开时，点击预览使其获得焦点。
 
 | 翻译来源 | 使用前的配置 | 文本发送到哪里 |
 | --- | --- | --- |
-| Google Translate | 无需密钥，从内置列表选择目标语言 | Google 的非官方在线翻译接口，可能限流或暂停服务 |
-| AI Provider（默认） | 填写完整的 Chat Completions 地址、模型和所需的密钥 | 你配置的服务，默认是 OpenAI |
+| Google Translate（默认） | 无需密钥，从内置列表选择目标语言 | Google 的非官方在线翻译接口，可能限流或暂停服务 |
+| AI Provider | 填写完整的 Chat Completions 地址、模型和所需的密钥 | 你配置的服务，默认是 OpenAI |
 
-悬停在状态栏的语言名上，可以查看自动翻译状态和当前服务。点击 **Change translation source** 可以切换服务。请求失败时，扩展不会自行切换服务。
+已在用户设置中指定的翻译源优先于默认值。悬停在状态栏的语言名上，可以查看自动翻译状态和当前服务。点击 **Change translation source** 可以切换服务。请求失败时，扩展不会自行切换服务。
 
 ## 控制翻译和重试
 
@@ -36,21 +36,22 @@
 
 切到另一个 Markdown 预览时，扩展会停止上一份文档的未完成请求。返回时会继续因切换而中断的任务。点击预览中的链接后，动态预览可能短暂打开源文件标签，以确认实际路径，避免同名文件串译。
 
-## 配置 AI 服务
+## 用户设置与 AI 服务
 
-运行 `MarkDown Preview Translate: Configure AI Provider` 打开用户设置，或在 `Preferences: Open User Settings (JSON)` 中编辑以下配置。示例列出了全部默认值。
+以下是全部默认值，可在 `Preferences: Open User Settings (JSON)` 中修改。使用 AI 时，将 `translationReview.source` 改为 `"ai"`，再运行 `MarkDown Preview Translate: Configure AI Provider` 配置接口、模型和密钥。
 
 ```json
 {
   "translationReview.automatic": true,
-  "translationReview.source": "ai",
+  "translationReview.source": "google",
   "translationReview.targetLanguage": "zh-CN",
   "translationReview.endpoint": "https://api.openai.com/v1/chat/completions",
-  "translationReview.model": "gpt-4o-mini",
+  "translationReview.model": "gpt-6-luna",
   "translationReview.apiKey": ""
 }
 ```
 
+- **模型**仅在选择 AI 时生效。默认使用 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)。升级会保留手动指定的模型。使用 OpenAI 时，可重置 `translationReview.model` 以采用新默认值。使用其他服务时，请填写该服务支持的模型 ID。
 - **接口**必须兼容非流式 Chat Completions，并能按提示返回包含每个段落 ID 和译文的 JSON。地址要写到具体接口，不能包含凭据、查询参数或片段。扩展不跟随重定向。
 - **本地服务**可使用 `http://localhost`、`http://127.0.0.1` 或 `http://[::1]`，其他地址需要 HTTPS。使用远程工作区时，回环地址指向扩展宿主所在的机器。
 - **密钥**以明文保存在用户设置中，可能随 Settings Sync 同步。请勿分享或提交含密钥的设置。更换接口前先停用自动翻译并清空旧密钥。默认 OpenAI 服务缺少密钥时会先提示配置，不发送正文。免密服务可留空。Google 不使用 AI 密钥。

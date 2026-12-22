@@ -127,28 +127,28 @@
         "translationReview.source": {
           "type": "string",
           "enum": [
-            "ai",
-            "google"
+            "google",
+            "ai"
           ],
           "enumDescriptions": [
-            "Use your configured OpenAI-compatible AI endpoint and model.",
-            "Use Google's free unofficial online translation service without an API key. Text is sent to Google; availability and limits are not guaranteed."
+            "Use Google's free unofficial online translation service without an API key. Text is sent to Google; availability and limits are not guaranteed.",
+            "Use your configured OpenAI-compatible AI endpoint and model."
           ],
-          "default": "ai",
+          "default": "google",
           "scope": "application",
-          "description": "Translation provider. Changing it clears existing translations. No automatic provider fallback."
+          "description": "Translation provider. Google Translate is selected by default and receives preview text while automatic translation is enabled. Changing providers clears existing translations. No automatic fallback."
         },
         "translationReview.endpoint": {
           "type": "string",
           "default": "https://api.openai.com/v1/chat/completions",
           "scope": "application",
-          "description": "Complete OpenAI-compatible Chat Completions URL. While automatic translation is enabled, prose from the active native Markdown preview is sent to this endpoint."
+          "description": "Complete OpenAI-compatible Chat Completions URL. Preview text is sent here only when AI Provider is selected and automatic translation is enabled."
         },
         "translationReview.model": {
           "type": "string",
-          "default": "gpt-4o-mini",
+          "default": "gpt-6-luna",
           "scope": "application",
-          "description": "Model name accepted by your translation provider."
+          "description": "Model ID used only with AI Provider. For a custom endpoint, enter a model ID supported by that service."
         },
         "translationReview.apiKey": {
           "type": "string",
