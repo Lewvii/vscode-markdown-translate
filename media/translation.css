@@ -1,9 +1,16 @@
 .translation-review-translation {
   display: block;
+  margin-block-start: 0.35em;
+  padding-inline-start: 0.7em;
+  border-inline-start: 2px solid var(--vscode-textBlockQuote-border, currentColor);
   white-space: normal;
   overflow-wrap: anywhere;
+  unicode-bidi: isolate;
 }
 
 .translation-review-translation.translation-review-inline {
   display: inline;
+  margin-inline-start: 0.25em;
+  padding-inline-start: 0.5em;
+  border-inline-start-width: 1px;
 }

@@ -1,5 +1,7 @@
 import * as vscode from "vscode";
 
+import { userSetting } from "./configuration";
+import { isMarkdownPreview } from "./nativePreview";
 import { resolveTargetLanguage, translationLanguages } from "./translationLanguages";
 
 type SourcePick = vscode.QuickPickItem & { source: "ai" | "google" };
@@ -20,31 +22,44 @@ const translationSources: readonly SourcePick[] = [
   },
 ];
 
-export function registerTranslationControls(context: vscode.ExtensionContext): void {
+export function registerTranslationControls(context: vscode.ExtensionContext, automatic: () => boolean): () => void {
   const languageStatus = vscode.window.createStatusBarItem("translationReview.targetLanguage", vscode.StatusBarAlignment.Right, 100);
   const cancellation = new vscode.CancellationTokenSource();
   languageStatus.name = "MarkDown Preview Translate target language";
-  languageStatus.command = "translationReview.selectTargetLanguage";
 
-  const refresh = (): void => {
-    const configuration = vscode.workspace.getConfiguration("translationReview");
-    const source = configuration.get<string>("source", "ai");
-    const target = configuration.inspect<string>("targetLanguage");
-    const targetLanguage = target?.globalValue ?? target?.defaultValue ?? "zh-CN";
+  const refreshContent = (): void => {
+    let source: string;
+    let targetLanguage: string;
+    try {
+      source = userSetting("source");
+      targetLanguage = userSetting("targetLanguage");
+    } catch (error) {
+      languageStatus.text = "$(warning) Translation settings";
+      languageStatus.tooltip = error instanceof Error ? error.message : "Check your translation settings.";
+      languageStatus.accessibilityInformation = undefined;
+      languageStatus.command = "translationReview.configure";
+      return;
+    }
+    languageStatus.command = "translationReview.selectTargetLanguage";
     const language = resolveTargetLanguage(targetLanguage);
     const sourceChoice = translationSources.find((choice) => choice.source === source);
-    languageStatus.text = language?.label ?? targetLanguage;
+    const target = language?.label ?? targetLanguage;
+    const state = automatic() ? "enabled" : "disabled";
+    languageStatus.text = target || "Select Target Language";
+    languageStatus.accessibilityInformation = { label: `Translate to ${target}. Automatic translation ${state}.` };
     const tooltip = new vscode.MarkdownString();
-    tooltip.appendText(`Target language: ${language?.label ?? targetLanguage}. Click to change the target language.\n\n`);
+    tooltip.appendText(`Automatic translation is ${state}.\n\n`);
+    tooltip.appendText(`Target language: ${target}. Click to change the target language.\n\n`);
     tooltip.appendText(`Current translation source: ${sourceChoice?.label ?? source}.\n\n`);
     tooltip.appendMarkdown("[Change translation source](command:translationReview.selectSource)");
     if (sourceChoice?.detail) tooltip.appendText(`\n\n${sourceChoice.detail}`);
     tooltip.isTrusted = { enabledCommands: ["translationReview.selectSource"] };
     languageStatus.tooltip = tooltip;
+  };
 
+  const refreshVisibility = (): void => {
     const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    const visible = (input instanceof vscode.TabInputWebview && input.viewType === "mainThreadWebview-markdown.preview")
-      || (input instanceof vscode.TabInputCustom && input.viewType === "vscode.markdown.preview.editor")
+    const visible = isMarkdownPreview(input)
       || (input instanceof vscode.TabInputText && vscode.workspace.textDocuments.some((document) =>
         !document.isClosed && document.languageId === "markdown" && document.uri.toString() === input.uri.toString()));
     if (visible) {
@@ -63,8 +78,7 @@ export function registerTranslationControls(context: vscode.ExtensionContext): v
     vscode.commands.registerCommand("translationReview.configure", () =>
       vscode.commands.executeCommand("workbench.action.openSettings", "translationReview")),
     vscode.commands.registerCommand("translationReview.selectSource", async () => {
-      const configuration = vscode.workspace.getConfiguration("translationReview");
-      const current = configuration.get<string>("source", "ai");
+      const current = userSetting("source");
       const selected = await vscode.window.showQuickPick(
         translationSources.map((source) => ({ ...source, picked: source.source === current })),
         {
@@ -77,7 +91,7 @@ export function registerTranslationControls(context: vscode.ExtensionContext): v
       );
       if (!selected || cancellation.token.isCancellationRequested) return;
       const latest = vscode.workspace.getConfiguration("translationReview");
-      if (latest.get<string>("source", "ai") !== selected.source) {
+      if (userSetting("source") !== selected.source) {
         await latest.update("source", selected.source, vscode.ConfigurationTarget.Global);
       }
       if (selected.source === "ai" && !cancellation.token.isCancellationRequested) {
@@ -85,16 +99,14 @@ export function registerTranslationControls(context: vscode.ExtensionContext): v
       }
     }),
     vscode.commands.registerCommand("translationReview.selectTargetLanguage", async () => {
-      const configuration = vscode.workspace.getConfiguration("translationReview");
-      const target = configuration.inspect<string>("targetLanguage");
-      const current = target?.globalValue ?? target?.defaultValue ?? "zh-CN";
+      const current = userSetting("targetLanguage");
       const currentLanguage = resolveTargetLanguage(current);
       const languages: LanguagePick[] = translationLanguages.map((language) => ({
         code: language.code,
         label: language.label,
         picked: language.code === currentLanguage?.code,
       }));
-      if (configuration.get<string>("source", "ai") === "ai") {
+      if (userSetting("source") === "ai") {
         languages.push({
           code: customLanguageCode,
           label: "Custom language",
@@ -113,23 +125,24 @@ export function registerTranslationControls(context: vscode.ExtensionContext): v
           value: currentLanguage ? "" : current,
           ignoreFocusOut: true,
           validateInput: (input) => input.trim() ? undefined : "Enter a target language.",
-        });
+        }, cancellation.token);
         if (custom === undefined || cancellation.token.isCancellationRequested) return;
         value = custom.trim();
       }
-      const latest = vscode.workspace.getConfiguration("translationReview").inspect<string>("targetLanguage");
-      if ((latest?.globalValue ?? latest?.defaultValue ?? "zh-CN") !== value) {
+      if (userSetting("targetLanguage") !== value) {
         await vscode.workspace.getConfiguration("translationReview").update("targetLanguage", value, vscode.ConfigurationTarget.Global);
       }
     }),
-    vscode.window.tabGroups.onDidChangeTabs(refresh),
-    vscode.window.tabGroups.onDidChangeTabGroups(refresh),
-    vscode.window.onDidChangeActiveTextEditor(refresh),
-    vscode.workspace.onDidOpenTextDocument(refresh),
-    vscode.workspace.onDidCloseTextDocument(refresh),
+    vscode.window.tabGroups.onDidChangeTabs(refreshVisibility),
+    vscode.window.tabGroups.onDidChangeTabGroups(refreshVisibility),
+    vscode.window.onDidChangeActiveTextEditor(refreshVisibility),
+    vscode.workspace.onDidOpenTextDocument(refreshVisibility),
+    vscode.workspace.onDidCloseTextDocument(refreshVisibility),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration("translationReview")) refresh();
+      if (event.affectsConfiguration("translationReview")) refreshContent();
     }),
   );
-  refresh();
+  refreshContent();
+  refreshVisibility();
+  return refreshContent;
 }

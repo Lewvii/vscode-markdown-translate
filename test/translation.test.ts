@@ -301,3 +301,36 @@ test("endpoint normalization accepts HTTPS and loopback HTTP only", () => {
     });
   }
 });
+
+test("未填写密钥时先提示配置，不向默认 OpenAI 服务发送正文", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 401 }));
+  const endpoint = "https://api.openai.com/v1/chat/completions";
+  await assert.rejects(translateBatch(source, { ...settings, endpoint }, "", new AbortController().signal), TranslationAuthenticationError);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("读取响应体也受超时约束，超时不取消调用方", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const caller = new AbortController();
+  let reading!: () => void;
+  const started = new Promise<void>(resolve => { reading = resolve; });
+  t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+    const signal = init.signal;
+    assert(signal);
+    return {
+      ok: true,
+      json() {
+        reading();
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("private response body")), { once: true });
+        });
+      },
+    };
+  });
+  const endpoint = "https://example.org/v1/chat/completions";
+  const pending = translateBatch(source, { ...settings, endpoint }, "", caller.signal);
+  await started;
+  t.mock.timers.tick(90_000);
+  await assert.rejects(pending, /timed out/i);
+  assert.equal(caller.signal.aborted, false);
+});

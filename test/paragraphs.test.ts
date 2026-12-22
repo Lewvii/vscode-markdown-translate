@@ -783,3 +783,23 @@ test("preserves native hard and soft line breaks in translated prose", () => {
     assert.equal(html, native + `<p class="translation-review-translation">第一行<br>\n第二行${breaks ? "<br>\n" : "\n"}第三行</p>\n`);
   }
 });
+
+test("停用时直接使用原生预览，重新启用后恢复段落提取", () => {
+  const md = new MarkdownIt();
+  const env = { currentDocument: sourceUri() };
+  const source = "# Title\n\nRead the guide.";
+  const native = md.render(source, env);
+  let enabled = false;
+  let captures = 0;
+  extendMarkdownIt(md, (_uri, paragraphs) => {
+    captures++;
+    return new Map([[paragraphs[0].id, "标题"]]);
+  }, () => enabled);
+  assert.equal(md.render(source, env), native);
+  assert.equal(captures, 0);
+  enabled = true;
+  assert.match(md.render(source, env), /标题/);
+  enabled = false;
+  assert.equal(md.render(source, env), native);
+  assert.equal(captures, 1);
+});

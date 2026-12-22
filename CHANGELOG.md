@@ -1,85 +1,93 @@
-# Changelog
+# 更新记录
 
-## Unreleased
+## 未发布
 
-- Publish version tags through GitHub Actions with Marketplace OIDC authentication, after version validation, type checking, and tests.
-- Configure the AI endpoint, model, and API key together in native User Settings, opened from AI Provider selection and authentication errors.
-- Replace SecretStorage and the separate Set API Key command with the plain-text, user-level translationReview.apiKey setting. Previously saved secrets are not read or migrated.
-- Use a transparent double-eye extension icon with the left blue eye mirrored toward the right red eye. Keep single-eye toolbar icons blue while disabled and red while enabled, with increased opacity and unchanged detail.
-- Render toolbar eyes as opaque SVG paths traced from the original artwork, with separate light-theme and dark-theme colors. Keep the double-eye extension icon unchanged.
-- Enable automatic translation by default when a window starts. Opening a Markdown preview translates through the selected provider without a toggle click; manual disabling lasts until the window reloads.
-- Add the user-level `translationReview.automatic` checkbox, checked by default, to choose the automatic translation state at window startup. Changing it requires a window reload; the eye button remains a session-only toggle.
-- Skip paragraphs locally when their dominant language confidently matches the target, for both AI and Google translation. Apply the same rule across detection languages, allowing embedded foreign terms without script restrictions. Keep uncertain text eligible for translation, distinguish Simplified and Traditional Chinese, and leave skipped paragraphs unchanged.
-- Clear cached translations and restore original Markdown previews when translation is disabled. Cancel unfinished requests and translate afresh when enabled again.
-- Show only English language names in the target-language picker, without codes or alias descriptions.
-- Use reliable document language context for ambiguous headings and technical prose, without overriding reliably detected foreign languages or required Simplified/Traditional Chinese conversions.
-- Suppress unchanged translations consistently across Markdown and native frontmatter while retaining completed results in the cache.
+- 增加 **Retry Unfinished Translations** 命令。请求失败或手动取消后，可以保留已完成的译文并补译剩余段落。
+- 修复重复执行启用或停用命令会反转状态的问题。状态栏提示和无障碍标签会说明自动翻译是否开启。
+- 切换预览后返回时，继续因切换而中断的翻译。编辑同一份文档时，复用可以唯一匹配且格式未变的已完成译文。
+- 合并短时间内的多次刷新，减少整份预览重复渲染。译文使用随主题变化的分隔线。任务结束后不再额外弹出完成通知。
+- 默认 OpenAI 服务未填写密钥时在本地提示，避免发送正文。AI 和 Google 都会在发出首个请求前检查所有待翻译段落。
+- 推迟语言识别模块的初始化，同一文档内的相同文本只分析一次。停用自动翻译时跳过段落提取。
+- 新增 `npm run check` 和扩展入口回归测试，更新中文使用指南和预览示例。
+
+## 0.5.12
+
+- 在请求前识别段落的主要语言，跳过已符合目标语言的文字，区分简体与繁体中文。判断短标题时参考文档中可靠的语言证据。
+- 关闭自动翻译时取消未完成请求、清空译文缓存并恢复原始预览。再次开启时重新翻译。
+- 目标语言选择列表只显示英文名称。
+- 正文和 Front Matter 中与原文相同的译文不再重复显示，已完成的结果仍会缓存。
+
+## 0.5.6
+
+- 增加默认开启的用户设置 `translationReview.automatic`，控制窗口启动时的自动翻译状态。更改后重载窗口生效，眼睛按钮仅控制当前会话。
+
+## 0.5.5
+
+- 窗口启动时默认开启自动翻译。打开 Markdown 预览即可开始翻译，手动停用后保持到重载窗口。
+- 更新扩展图标和预览工具栏的眼睛图标，适配浅色和深色主题。蓝色表示已停用，红色表示已启用。
+
+## 0.5.2
+
+- 选择 AI 服务或遇到认证错误时，可以直接打开用户设置，统一配置接口、模型和密钥。
+- 改用明文用户设置 `translationReview.apiKey`，移除单独设置密钥的命令。旧版 SecretStorage 中的密钥不会被读取或迁移。
+
+## 0.5.1
+
+- 增加由版本标签触发的 GitHub Actions 发布流程。校验版本、类型和测试后，通过 OIDC 发布到 Marketplace。
 
 ## 0.5.0
 
-- Rename the extension to MarkDown Preview Translate and prepare the Roland.markdown-preview-translate package for the VS Code Marketplace.
-- Use English for commands, status-bar tooltips, language names, prompts, progress notifications, and error messages.
-- Replace the README with an English usage guide.
-- Keep existing setting and command identifiers, target-language aliases, and translation behavior.
+- 扩展更名为 MarkDown Preview Translate，Marketplace 标识为 `Roland.markdown-preview-translate`。
+- 界面命令、状态栏提示、语言名称、通知和使用指南改为英文。保留原有命令与设置标识、语言别名及翻译行为。
 
 ## 0.4.0
 
-- Turn the preview translation action into a window-session automatic translation toggle, with a globe when disabled and an eye when enabled.
-- Translate the active native Markdown preview after link navigation, including links between files sharing the same basename.
-- Reuse completed paragraph translations, stop outstanding work on disable, and reject late responses while preserving completed output.
-- Keep automatic mode off after window reload and restart current-preview translation after document or translation-setting changes while enabled.
+- 将预览翻译按钮改为窗口会话级自动翻译开关，启动时默认关闭。
+- 支持跟随预览链接翻译当前文档，包括不同路径下的同名文件。
+- 缓存已完成段落，停用时终止未完成请求并忽略迟到的响应。文档或翻译配置变化时重新处理当前预览。
 
 ## 0.3.1
 
-- Combine translation controls into one status-bar item displaying the target language name. Click it to select a language, or hover and click the source link to change providers.
-- Restore the custom-language picker identifier so AI custom language selection compiles and works.
+- 将语言和来源选择合并到同一个状态栏入口。点击切换语言，悬停后可更换来源。
+- 修复 AI 自定义语言选项的标识和编译问题。
 
 ## 0.3.0
 
-- Add Google free online translation alongside the existing AI endpoint, without sharing AI credentials or falling back between providers.
-- Add native status-bar source and target-language pickers with searchable language names and codes.
-- Preserve local code and formatting markers in free mode, bound Unicode-safe requests, and cancel outstanding work on provider changes.
-- Use user-level target language settings so workspace overrides cannot mask language picker choices.
+- 增加 Google 在线翻译选项，不使用 AI 凭据。来源之间不会自动切换。
+- 增加来源和目标语言选择器，目标语言保存在用户设置中。
+- Google 模式在本地保留代码和格式标记，按 Unicode 字符安全分块，更换来源后取消未完成请求。
 
 ## 0.2.6
 
-- Translate short documents in one ID-based batch request instead of one request per paragraph.
-- Pack longer documents into size-bounded batches with up to three concurrent requests.
-- Validate complete batch IDs and protected formatting before publishing; refresh the preview once per completed batch.
-- Stop pending work on cancellation or failure, preserving completed batches without publishing late responses.
+- 短文档合并为一个按段落 ID 匹配的请求，长文档按大小分批，最多并发三批。
+- 提交前校验 ID 和格式标记。失败或取消后保留已完成批次，停止剩余请求并忽略迟到的响应。
 
 ## 0.2.5
 
-- Place short translations beside the original heading, label, list item, or table value.
-- Keep long text and multiline translations below the original, preserving native formatting and link targets.
+- 短标题、标签、列表项和表格值的译文与原文并排显示。较长或多行译文放在下方，保留排版和链接目标。
 
 ## 0.2.4
 
-- Translate text keys, scalar values, and list items inside native frontmatter tables.
-- Preserve heading levels, emphasis, strikethrough, line breaks, and clickable link targets in translations.
-- Keep completed translations stable when native renderers annotate cached tokens.
-- Exclude translated blocks from native source-line mappings while preserving their styling.
+- 支持原生 Front Matter 表格的键、简单值和列表项。
+- 保留标题级别、强调、删除线、换行和链接。兼容原生渲染器对缓存标记的修改，避免译文干扰源码行定位。
 
 ## 0.2.3
 
-- Ignore repeated clicks while a translation is running.
-- Reject altered inline-code markers with a visible error instead of reporting a missing translation as complete.
+- 翻译期间忽略重复点击。行内代码标记被改动时明确报告错误。
 
 ## 0.2.2
 
-- Keep inline code in its original form below translations without sending code content to the translation service.
-- Leave prose paragraphs with inline math untranslated so their formulas stay with the original English.
+- 行内代码由本地还原，不向服务发送代码内容。含行内公式的段落保持原样。
 
 ## 0.2.1
 
-- Translate English prose in the built-in Markdown Preview while preserving existing images, SVG, diagrams, math, code, links, and renderer extensions.
-- Add a translation icon to the native preview title bar and bind translations to document versions and paragraph occurrences.
+- 在内置 Markdown 预览中翻译英文正文，保留图片、SVG、图表、公式、代码、链接和其他渲染扩展。
+- 增加预览标题栏翻译按钮，将译文绑定到文档版本和段落位置。
 
 ## 0.2.0
 
-- Replace the separate custom editor with bilingual blocks in the built-in Markdown Preview.
+- 将独立编辑器改为内置 Markdown 预览中的双语内容块。
 
 ## 0.1.0
 
-- Add an optional translation review custom editor for Markdown and text files.
-- Translate through a configurable OpenAI-compatible endpoint without changing the source file.
+- 增加可选的 Markdown 和文本翻译审阅编辑器，支持通过兼容 OpenAI 的接口翻译，保留源文件。

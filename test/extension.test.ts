@@ -1,0 +1,387 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test, { type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { compileFunction } from "node:vm";
+import MarkdownIt from "markdown-it";
+
+class Disposable {
+  constructor(readonly dispose: () => void) {}
+}
+
+class EventEmitter<T> {
+  private readonly listeners = new Set<(value: T) => void>();
+  event = (listener: (value: T) => void) => {
+    this.listeners.add(listener);
+    return new Disposable(() => this.listeners.delete(listener));
+  };
+  fire(value: T) {
+    for (const listener of this.listeners) listener(value);
+  }
+  dispose() { this.listeners.clear(); }
+}
+
+class Uri {
+  constructor(private readonly value: string) {}
+  toString() { return this.value; }
+}
+
+class TabInputCustom {
+  readonly viewType = "vscode.markdown.preview.editor";
+  constructor(readonly uri: Uri) {}
+}
+
+class TabInputWebview {
+  readonly viewType = "mainThreadWebview-markdown.preview";
+}
+
+class TabInputText {
+  constructor(readonly uri: Uri) {}
+}
+
+type Tab = { input: TabInputCustom | TabInputWebview | TabInputText };
+
+class CancellationTokenSource {
+  private readonly cancelled = new EventEmitter<void>();
+  readonly token = { isCancellationRequested: false, onCancellationRequested: this.cancelled.event };
+  cancel() {
+    this.token.isCancellationRequested = true;
+    this.cancelled.fire();
+  }
+  dispose() { this.cancelled.dispose(); }
+}
+
+type Document = { uri: Uri; version: number; text: string };
+type Extension = { activate(context: { subscriptions: Disposable[] }): { extendMarkdownIt(md: MarkdownIt): MarkdownIt } };
+
+// 从 package.json 的 main 加载生产构建，只替换宿主 API 和网络。
+const load = compileFunction(readFileSync(require.resolve(process.cwd()), "utf8"), ["require", "module", "exports"]);
+
+function preview(t: TestContext, automatic = true) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const subscriptions: Disposable[] = [];
+  const commands = new Map<string, () => Promise<void>>();
+  const settings = new Map<string, unknown>([
+    ["source", "google"], ["targetLanguage", "zh-CN"], ["automatic", automatic],
+  ]);
+  const tabs = new EventEmitter<void>();
+  const edits = new EventEmitter<{ document: Document }>();
+  const closed = new EventEmitter<Document>();
+  const config = new EventEmitter<{ affectsConfiguration(name: string): boolean }>();
+  const documents: Document[] = [];
+  const group = { tabs: [] as Tab[], activeTab: undefined as Tab | undefined, viewColumn: 1 };
+  const webview = { input: new TabInputWebview() };
+  let dynamicSource: Document | undefined;
+  const visibleTextEditors: { document: Document; viewColumn: number }[] = [];
+  const errors: string[] = [];
+  const notices: string[] = [];
+  const sent: string[] = [];
+  let refreshes = 0;
+  let progress: CancellationTokenSource | undefined;
+  let respond = async (text: string, _signal: AbortSignal) => Response.json([[[`译文 ${text}`]]]);
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const text = input.searchParams.get("q");
+    assert(text && init.signal);
+    sent.push(text);
+    return respond(text, init.signal);
+  });
+  const host = {
+    Disposable, EventEmitter, Uri, TabInputCustom, TabInputText, TabInputWebview,
+    CancellationTokenSource, StatusBarAlignment: {}, ProgressLocation: {},
+    MarkdownString: class { appendText() {} appendMarkdown() {} },
+    commands: {
+      registerCommand(name: string, handler: () => Promise<void>) {
+        commands.set(name, handler);
+        return new Disposable(() => commands.delete(name));
+      },
+      async executeCommand(name: string, index: number): Promise<unknown> {
+        if (name === "markdown.showSource") {
+          assert(dynamicSource);
+          const editor = { document: dynamicSource, viewColumn: group.viewColumn };
+          visibleTextEditors.push(editor);
+          group.activeTab = { input: new TabInputText(dynamicSource.uri) };
+          tabs.fire();
+          return editor;
+        }
+        if (name === "workbench.action.openEditorAtIndex") {
+          group.activeTab = group.tabs[index];
+          tabs.fire();
+          return;
+        }
+        if (name === "markdown.preview.refresh") {
+          refreshes++;
+          for (const document of documents) render(document);
+        } else if (name !== "setContext") {
+          assert.fail(`意外命令 ${name}`);
+        }
+        return undefined;
+      },
+    },
+    window: {
+      visibleTextEditors,
+      createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+      onDidChangeActiveTextEditor: tabs.event,
+      tabGroups: { activeTabGroup: group, all: [group], onDidChangeTabs: tabs.event, onDidChangeTabGroups: tabs.event },
+      withProgress: (_options: unknown, run: (reporter: unknown, token: unknown) => Promise<void>) => {
+        progress = new CancellationTokenSource();
+        return run({ report() {} }, progress.token);
+      },
+      async showErrorMessage(message: string) { errors.push(message); },
+      async showInformationMessage(message: string) { notices.push(message); },
+    },
+    workspace: {
+      isTrusted: true, textDocuments: documents,
+      getConfiguration: () => ({
+        get: (key: string) => settings.get(key),
+        inspect: (key: string) => ({ globalValue: settings.get(key) }),
+      }),
+      openTextDocument: async (uri: Uri) => documents.find(document => document.uri === uri),
+      onDidOpenTextDocument: new EventEmitter<Document>().event,
+      onDidChangeTextDocument: edits.event,
+      onDidCloseTextDocument: closed.event,
+      onDidChangeConfiguration: config.event,
+    },
+  };
+  const mod = { exports: {} as Extension };
+  load((name: string) => name === "vscode" ? host : require(name), mod, mod.exports);
+  const md = mod.exports.activate({ subscriptions }).extendMarkdownIt(new MarkdownIt());
+  t.after(() => { for (const item of subscriptions) item.dispose(); });
+
+  function render(document: Document) {
+    return md.render(document.text, { currentDocument: document.uri });
+  }
+  function focus(document: Document) {
+    group.activeTab = group.tabs.find(tab => tab.input instanceof TabInputCustom && tab.input.uri === document.uri);
+    tabs.fire();
+    return render(document);
+  }
+  return {
+    sent, errors, notices, render, focus,
+    get refreshes() { return refreshes; },
+    setResponse(handler: typeof respond) { respond = handler; },
+    cancel() { progress?.cancel(); },
+    navigate(document: Document) {
+      dynamicSource = document;
+      if (group.activeTab !== webview) {
+        group.tabs.push(webview);
+        group.activeTab = webview;
+        tabs.fire();
+      }
+      return render(document);
+    },
+    close(document: Document) {
+      documents.splice(documents.indexOf(document), 1);
+      closed.fire(document);
+    },
+    async command(id: string) {
+      const command = commands.get(`translationReview.${id}`);
+      assert(command, id);
+      await command();
+    },
+    open(text: string) {
+      const document = { text, uri: new Uri(`file:///${documents.length}/notes.md`), version: 1 };
+      documents.push(document);
+      group.tabs.push({ input: new TabInputCustom(document.uri) });
+      focus(document);
+      return document;
+    },
+    edit(document: Document, text: string) {
+      document.version++;
+      document.text = text;
+      edits.fire({ document });
+      return render(document);
+    },
+    configure(key: string, value: string) {
+      settings.set(key, value);
+      config.fire({ affectsConfiguration: name => name === `translationReview.${key}` });
+    },
+    async settle() {
+      t.mock.timers.tick(500);
+      await setImmediate();
+    },
+  };
+}
+
+test("启用和停用命令可重复执行，停用后清空所有译文", async t => {
+  const app = preview(t, false);
+  const doc = app.open("Install");
+  await app.command("disableAutomatic");
+  await app.settle();
+  assert.deepEqual(app.sent, []);
+  await app.command("translate");
+  await app.command("translate");
+  assert.match(app.render(doc), /译文 Install/);
+  await app.command("disableAutomatic");
+  await app.command("disableAutomatic");
+  await app.settle();
+  assert.doesNotMatch(app.render(doc), /译文/);
+  assert.deepEqual(app.sent, ["Install"]);
+});
+
+test("同一文档编辑后复用位置变化的未改段落，替换正文或链接目标时重译", async t => {
+  const app = preview(t);
+  const doc = app.open("Install\n\n[Guide](first.md)\n\nOld");
+  await app.settle();
+  assert.match(app.render(doc), /译文 Old/);
+  const updated = app.edit(doc, "New\n\nInstall\n\n[Guide](second.md)");
+  assert.doesNotMatch(updated, /译文 Old|译文 Guide/);
+  assert.match(updated, /译文 Install/);
+  await app.settle();
+  assert.deepEqual(app.sent, ["Install", "Guide", "Old", "New", "Guide"]);
+  assert.match(app.render(doc), /href="second.md">译文 Guide/);
+  app.configure("targetLanguage", "fr");
+  assert.doesNotMatch(app.render(doc), /译文/);
+  await app.settle();
+  assert.deepEqual(app.sent.slice(5), ["New", "Install", "Guide"]);
+});
+
+test("切换同名预览会撤销旧请求，返回时自动续译并丢弃迟到的结果", async t => {
+  const app = preview(t);
+  let release!: () => void;
+  const late = new Promise<void>(resolve => { release = resolve; });
+  app.setResponse(async text => {
+    if (text === "First" && app.sent.length === 1) {
+      await late;
+      return Response.json([[["迟到"]]]);
+    }
+    return Response.json([[[`译文 ${text}`]]]);
+  });
+  const first = app.open("First");
+  await app.settle();
+  app.open("Second");
+  await app.settle();
+  release();
+  await setImmediate();
+  assert.doesNotMatch(app.focus(first), /迟到/);
+  await app.settle();
+  assert.deepEqual(app.sent, ["First", "Second", "First"]);
+  assert.match(app.render(first), /译文 First/);
+  assert.deepEqual(app.errors, []);
+});
+
+test("失败后停止自动请求，显式重试仅发送未完成段落", async t => {
+  const app = preview(t);
+  app.setResponse(async text => {
+    if (text === "Second" && app.sent.length <= 2) {
+      await setImmediate();
+      return new Response(null, { status: 429 });
+    }
+    return Response.json([[[`译文 ${text}`]]]);
+  });
+  const doc = app.open("First\n\nSecond");
+  await app.settle();
+  await setImmediate();
+  app.focus(doc);
+  await app.settle();
+  assert.match(app.render(doc), /译文 First/);
+  assert.equal(app.errors.length, 1);
+  assert.deepEqual(app.sent, ["First", "Second"]);
+  await app.command("retry");
+  assert.deepEqual(app.sent, ["First", "Second", "Second"]);
+  assert.match(app.render(doc), /译文 Second/);
+  assert.deepEqual(app.notices, []);
+  await app.command("retry");
+  assert.deepEqual(app.sent, ["First", "Second", "Second"]);
+  assert.match(app.notices[0], /no unfinished translations/);
+});
+
+test("用户取消后保持暂停，直到手动重试", async t => {
+  const app = preview(t);
+  app.setResponse(async (_text, signal) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+  }));
+  const doc = app.open("Retry");
+  await app.settle();
+  app.cancel();
+  await setImmediate();
+  app.focus(doc);
+  await app.settle();
+  assert.deepEqual(app.sent, ["Retry"]);
+  app.setResponse(async () => Response.json([[["重试"]]]));
+  await app.command("retry");
+  assert.match(app.render(doc), /重试/);
+  assert.deepEqual(app.errors, []);
+});
+
+test("短时间内完成多段翻译只刷新一次预览", async t => {
+  const app = preview(t);
+  const doc = app.open("First\n\nSecond\n\nThird\n\nFourth");
+  await app.settle();
+  await app.settle();
+  assert.equal(app.sent.length, 4);
+  assert.equal(app.refreshes, 1);
+  assert.equal(app.render(doc).match(/译文/g)?.length, 4);
+});
+
+test("动态预览在同名文件间跳转，不依赖标签标题或焦点变化", async t => {
+  const app = preview(t);
+  const first = app.open("First");
+  const second = app.open("Second");
+  app.navigate(first);
+  await app.settle();
+  assert.deepEqual(app.sent, ["First"]);
+  app.navigate(second);
+  await app.settle();
+  assert.deepEqual(app.sent, ["First", "Second"]);
+  assert.match(app.navigate(first), /译文 First/);
+  await app.settle();
+  assert.deepEqual(app.sent, ["First", "Second"]);
+  assert.deepEqual(app.errors, []);
+});
+
+test("重复段落按出现位置分别显示，编辑后不串用旧译文", async t => {
+  const app = preview(t);
+  app.setResponse(async () => Response.json([[[`译文${app.sent.length}`]]]));
+  const doc = app.open("Same\n\nSame");
+  await app.settle();
+  assert.match(app.render(doc), /译文1[\s\S]+译文2/);
+  assert.doesNotMatch(app.edit(doc, "Same"), /译文/);
+  await app.settle();
+  assert.match(app.render(doc), /译文3/);
+});
+
+for (const action of ["停用", "编辑", "关闭", "修改设置"]) {
+  test(`${action}后到达的响应不会恢复旧译文`, async t => {
+    const app = preview(t);
+    let signal!: AbortSignal;
+    let release!: () => void;
+    const late = new Promise<void>(resolve => { release = resolve; });
+    app.setResponse(async (_text, requestSignal) => {
+      signal = requestSignal;
+      await late;
+      return Response.json([[["过期译文"]]]);
+    });
+    const doc = app.open("Old");
+    await app.settle();
+    if (action === "停用") await app.command("disableAutomatic");
+    if (action === "编辑") app.edit(doc, "New");
+    if (action === "关闭") app.close(doc);
+    if (action === "修改设置") app.configure("targetLanguage", "de");
+    assert.equal(signal.aborted, true);
+    release();
+    await setImmediate();
+    assert.doesNotMatch(app.render(doc), /过期译文/);
+    assert.deepEqual(app.errors, []);
+  });
+}
+
+test("动态预览返回已完成的同名页面时停止上一页的请求", async t => {
+  const app = preview(t);
+  const first = app.open("First");
+  const second = app.open("Second");
+  app.navigate(first);
+  await app.settle();
+  let current!: AbortSignal;
+  app.setResponse(async (_text, signal) => new Promise((_resolve, reject) => {
+    current = signal;
+    signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+  }));
+  app.navigate(second);
+  await app.settle();
+  assert.equal(current.aborted, false);
+  assert.match(app.navigate(first), /译文 First/);
+  await app.settle();
+  assert.equal(current.aborted, true);
+  assert.deepEqual(app.sent, ["First", "Second"]);
+  assert.deepEqual(app.errors, []);
+});

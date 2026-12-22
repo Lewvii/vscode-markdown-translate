@@ -1,8 +1,8 @@
 import { eld } from "eld/small";
 import { Converter, type ConverterFunction } from "opencc-js";
+import { markerPattern } from "./segments";
 import { resolveTargetLanguage } from "./translationLanguages";
 
-const detector = eld.newInstance();
 let toSimplified: ConverterFunction | undefined;
 let toTraditional: ConverterFunction | undefined;
 
@@ -30,15 +30,15 @@ const latin = /^\p{Script=Latin}+$/u;
 const words = new Intl.Segmenter(undefined, { granularity: "word" });
 
 function analyze(text: string) {
-  const prose = text.replace(/⟦(?:FORMAT|INLINE_CODE)_\d+⟧/g, " ").trim();
+  const prose = text.replace(markerPattern, " ").trim();
   let sample = prose.replace(/\b[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+\b/gu, " ");
-  let result = detector.detect(sample);
+  let result = eld.detect(sample);
   if (!result.isReliable()) {
     const terms = sample.match(/\p{Script=Latin}[\p{Script=Latin}\p{M}\p{N}_-]*/gu) ?? [];
     const native = sample.replace(/\p{Script=Latin}[\p{Script=Latin}\p{M}\p{N}_-]*/gu, " ");
     if ((native.match(/\p{L}/gu)?.length ?? 0) > terms.length) {
       sample = native;
-      result = detector.detect(sample);
+      result = eld.detect(sample);
     }
   }
   let weight = 0;
@@ -53,15 +53,21 @@ export function findTargetLanguageTexts(texts: readonly string[], targetLanguage
   const target = resolveTargetLanguage(targetLanguage)?.code;
   if (!target) return matches;
   const language = target.startsWith("zh-") ? "zh" : target === "nb" ? "no" : target;
-  const paragraphs = texts.map(analyze);
+  const paragraphs = new Map<string, ReturnType<typeof analyze>>();
   let targetWeight = 0;
   let total = 0;
-  for (const paragraph of paragraphs) {
+  // 同一文本只检测一次，但每次出现都计入文档的语言权重。
+  for (const text of texts) {
+    let paragraph = paragraphs.get(text);
+    if (!paragraph) {
+      paragraph = analyze(text);
+      paragraphs.set(text, paragraph);
+    }
     total += paragraph.weight;
     if (paragraph.language === language) targetWeight += paragraph.weight;
   }
   const contextMatches = targetWeight > total / 2;
-  for (const paragraph of paragraphs) {
+  for (const paragraph of paragraphs.values()) {
     if (paragraph.language ? paragraph.language !== language
       : !contextMatches || !(scripts[language] ?? latin).test(paragraph.letters)) continue;
     if (target === "zh-CN") {

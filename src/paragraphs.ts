@@ -2,9 +2,11 @@ import type MarkdownIt from "markdown-it";
 import type { RenderRule } from "markdown-it/lib/renderer.mjs";
 import Token from "markdown-it/lib/token.mjs";
 import { captureFrontMatter, type FrontMatterCapture } from "./frontmatter";
+import { markerPattern, preservesFormatting, type TranslationSegment } from "./segments";
 import { isUnchangedTranslation, shouldInlineTranslation } from "./translationLayout";
 
-export type Paragraph = { id: string; text: string; markers: readonly string[]; formatting: string };
+export { preservesFormatting } from "./segments";
+export type Paragraph = TranslationSegment & { formatting: string };
 
 type Block = { paragraph: Paragraph; open: Token; protectedTokens: readonly Token[]; close: number; inside: boolean };
 type RenderFrame = { tokens: readonly Token[]; insertions: ReadonlyMap<number, { html: string; inside: boolean }>; frontMatter: ReadonlyMap<number, string> };
@@ -91,13 +93,8 @@ function inlineProse(md: MarkdownIt, children: readonly Token[], htmlTags: strin
 }
 
 function worthTranslating(text: string): boolean {
-  const prose = text.replace(/⟦(?:INLINE_CODE|FORMAT)_\d+⟧/g, "");
+  const prose = text.replace(markerPattern, "");
   return /\p{L}/u.test(prose);
-}
-
-export function preservesFormatting(markers: readonly string[], translation: string): boolean {
-  const actual = translation.match(/⟦[^⟦⟧]*⟧|[⟦⟧]/g) ?? [];
-  return actual.length === markers.length && actual.every((marker, index) => marker === markers[index]);
 }
 
 function cloneToken(token: Token): Token {
@@ -112,7 +109,7 @@ function renderTranslation(md: MarkdownIt, translation: string, block: Block, op
   const tokens: Token[] = [];
   let start = 0;
   let index = 0;
-  for (const match of translation.matchAll(/⟦(?:INLINE_CODE|FORMAT)_\d+⟧/g)) {
+  for (const match of translation.matchAll(markerPattern)) {
     const text = new Token("text", "", 0);
     text.content = translation.slice(start, match.index);
     tokens.push(text, cloneToken(block.protectedTokens[index++]));
@@ -147,7 +144,7 @@ function extractBlocks(md: MarkdownIt, tokens: readonly Token[]): Block[] {
         const location = open.map?.join(":") ?? "unmapped";
         const formatting = JSON.stringify([
           open.tag,
-          open.attrs?.filter(([name]) => name !== "id") ?? [],
+          open.attrs?.filter(([name]) => name !== "id" && name !== "data-line") ?? [],
           open.hidden,
           protectedTokens.map(token => ({ ...token, attrs: token.attrs?.filter(([name]) => name !== "data-href") ?? [] })),
         ]);
@@ -171,7 +168,11 @@ function documentUri(env: unknown): string | undefined {
   return typeof uri === "string" && uri.length > 0 ? uri : undefined;
 }
 
-export function extendMarkdownIt(md: MarkdownIt, lookup: (uri: string, paragraphs: readonly Paragraph[]) => ReadonlyMap<string, string> | undefined): MarkdownIt {
+export function extendMarkdownIt(
+  md: MarkdownIt,
+  lookup: (uri: string, paragraphs: readonly Paragraph[]) => ReadonlyMap<string, string> | undefined,
+  enabled: () => boolean = () => true,
+): MarkdownIt {
   if (extended.has(md)) return md;
   extended.add(md);
   let frame: RenderFrame | undefined;
@@ -194,7 +195,7 @@ export function extendMarkdownIt(md: MarkdownIt, lookup: (uri: string, paragraph
     const previous = frame;
     frame = undefined;
     try {
-      const uri = documentUri(env);
+      const uri = enabled() ? documentUri(env) : undefined;
       if (uri !== undefined) {
         if (md.renderer.rules.front_matter !== frontMatterRule) {
           nativeFrontMatter = md.renderer.rules.front_matter;

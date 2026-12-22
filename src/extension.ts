@@ -1,464 +1,262 @@
 import type MarkdownIt from "markdown-it";
 import * as vscode from "vscode";
 
-import { extendMarkdownIt, type Paragraph } from "./paragraphs";
-import { TranslationAuthenticationError, type TranslationSettings } from "./translation";
-import { translateSegments } from "./translationBatches";
+import { readSettings, userSetting } from "./configuration";
 import { translateFreeSegments } from "./freeTranslation";
+import { activePreview, resolvePreviewSource } from "./nativePreview";
+import { extendMarkdownIt, type Paragraph } from "./paragraphs";
+import { PreviewSources, type Snapshot } from "./previewSources";
+import { TranslationAuthenticationError } from "./translation";
+import { translateSegments } from "./translationBatches";
 import { registerTranslationControls } from "./translationControls";
-import { findTargetLanguageTexts } from "./languageDetection.mjs";
 
-type TranslationConfiguration = TranslationSettings & { apiKey: string };
-
-type SourceState = {
-  document: vscode.TextDocument;
-  version: number;
-  paragraphs: readonly Paragraph[];
-  translations: Map<string, string>;
-};
-
+type MarkdownExtension = { extendMarkdownIt(md: MarkdownIt): MarkdownIt };
 type TranslationRequest = {
   document: vscode.TextDocument;
   version: number;
-  settings: TranslationConfiguration;
-  source: "ai" | "google";
   controller: AbortController;
+  snapshot?: Snapshot;
 };
-
-type NativePreview = {
-  tab: vscode.Tab;
-  group: vscode.TabGroup;
-  input: vscode.Tab["input"];
-  label: string;
-};
-
-type MarkdownExtension = { extendMarkdownIt(md: MarkdownIt): MarkdownIt };
-
-function readSettings(): TranslationConfiguration {
-  const configuration = vscode.workspace.getConfiguration("translationReview");
-  const endpoint = configuration.inspect<string>("endpoint");
-  const model = configuration.inspect<string>("model");
-  const targetLanguage = configuration.inspect<string>("targetLanguage");
-  const apiKey = configuration.inspect<string>("apiKey");
-  return {
-    endpoint: endpoint?.globalValue ?? endpoint?.defaultValue ?? "",
-    model: model?.globalValue ?? model?.defaultValue ?? "",
-    targetLanguage: targetLanguage?.globalValue ?? targetLanguage?.defaultValue ?? "",
-    apiKey: (apiKey?.globalValue ?? apiKey?.defaultValue ?? "").trim(),
-  };
-}
-
-function previewExists(preview: NativePreview): boolean {
-  return vscode.window.tabGroups.all.includes(preview.group)
-    && preview.group.tabs.includes(preview.tab)
-    && ((preview.input instanceof vscode.TabInputWebview && preview.tab.input instanceof vscode.TabInputWebview
-      && preview.input.viewType === preview.tab.input.viewType)
-      || (preview.input instanceof vscode.TabInputCustom && preview.tab.input instanceof vscode.TabInputCustom
-        && preview.input.viewType === preview.tab.input.viewType && preview.input.uri.toString() === preview.tab.input.uri.toString()))
-    && preview.tab.label === preview.label;
-}
-
-function previewIsActive(preview: NativePreview): boolean {
-  return previewExists(preview) && vscode.window.tabGroups.activeTabGroup === preview.group
-    && preview.group.activeTab === preview.tab;
-}
-
-async function restorePreview(preview: NativePreview, signal: AbortSignal): Promise<boolean> {
-  const groups = vscode.window.tabGroups.all.length;
-  for (let attempt = 0; attempt < groups; attempt++) {
-    if (signal.aborted || !previewExists(preview)) {
-      return false;
-    }
-    if (vscode.window.tabGroups.activeTabGroup === preview.group) {
-      break;
-    }
-    await vscode.commands.executeCommand("workbench.action.focusNextGroup");
-  }
-  if (signal.aborted || !previewExists(preview) || vscode.window.tabGroups.activeTabGroup !== preview.group) {
-    return false;
-  }
-  if (previewIsActive(preview)) {
-    return true;
-  }
-  const previousTab = preview.group.activeTab;
-  return new Promise<boolean>((resolve) => {
-    const finish = (restored: boolean): void => {
-      clearTimeout(timer);
-      tabs.dispose();
-      groupsChanged.dispose();
-      signal.removeEventListener("abort", cancel);
-      resolve(restored);
-    };
-    const observe = (): void => {
-      if (signal.aborted || !previewExists(preview) || vscode.window.tabGroups.activeTabGroup !== preview.group
-        || (preview.group.activeTab !== previousTab && preview.group.activeTab !== preview.tab)) {
-        finish(false);
-      } else if (previewIsActive(preview)) {
-        finish(true);
-      }
-    };
-    const cancel = (): void => finish(false);
-    const tabs = vscode.window.tabGroups.onDidChangeTabs(observe);
-    const groupsChanged = vscode.window.tabGroups.onDidChangeTabGroups(observe);
-    const timer = setTimeout(() => finish(false), 2_000);
-    signal.addEventListener("abort", cancel, { once: true });
-    const index = preview.group.tabs.indexOf(preview.tab);
-    if (signal.aborted || index < 0 || !previewExists(preview)) {
-      finish(false);
-      return;
-    }
-    // This command does not return its internal openEditor promise.
-    void vscode.commands.executeCommand("workbench.action.openEditorAtIndex", index).then(undefined, () => finish(false));
-  });
-}
-
-async function resolveSource(preview: NativePreview, value: unknown, signal: AbortSignal): Promise<vscode.TextDocument | undefined> {
-  if (!previewIsActive(preview) || signal.aborted) {
-    return undefined;
-  }
-  if (preview.input instanceof vscode.TabInputCustom && preview.input.viewType === "vscode.markdown.preview.editor") {
-    const uri = preview.input.uri;
-    if (uri.scheme === "webview-panel" || (value instanceof vscode.Uri && value.toString() !== uri.toString())) {
-      throw new Error("The preview source changed. Toggle automatic translation off and on in the current Markdown preview.");
-    }
-    const document = await vscode.workspace.openTextDocument(uri);
-    return !signal.aborted && previewIsActive(preview) ? document : undefined;
-  }
-  if (!(preview.input instanceof vscode.TabInputWebview) || preview.input.viewType !== "mainThreadWebview-markdown.preview") {
-    throw new Error("Use the translation button in VS Code's built-in Markdown preview.");
-  }
-  if (preview.tab.isPreview) {
-    await vscode.commands.executeCommand("workbench.action.keepEditor");
-    if (signal.aborted || !previewIsActive(preview)) {
-      return undefined;
-    }
-  }
-  const result: unknown = await vscode.commands.executeCommand("markdown.showSource");
-  const editor = vscode.window.visibleTextEditors.find((candidate) => candidate === result);
-  const sourceTab = vscode.window.tabGroups.activeTabGroup.activeTab;
-  if (signal.aborted || !previewExists(preview)) {
-    return undefined;
-  }
-  if (!editor || !(sourceTab?.input instanceof vscode.TabInputText)
-    || sourceTab.input.uri.toString() !== editor.document.uri.toString()
-    || editor.viewColumn !== vscode.window.tabGroups.activeTabGroup.viewColumn
-    || editor.document.uri.scheme === "webview-panel") {
-    throw new Error("Could not determine the exact preview source. No translation request was sent. Reopen the built-in Markdown preview and try again.");
-  }
-  if (!await restorePreview(preview, signal)) {
-    if (!signal.aborted) {
-      throw new Error("Could not restore the Markdown preview. No translation request was sent. Try again in that preview.");
-    }
-    return undefined;
-  }
-  return editor.document;
-}
 
 export function activate(context: vscode.ExtensionContext): MarkdownExtension {
-  registerTranslationControls(context);
-  const sources = new Map<string, SourceState>();
-  const requests = new Map<string, TranslationRequest>();
-  const routes = new Map<vscode.Tab, AbortController>();
-  const rendered = new vscode.EventEmitter<string>();
   let disposed = false;
-  const automaticSetting = vscode.workspace.getConfiguration("translationReview").inspect<boolean>("automatic");
-  let automatic: { attempted: WeakSet<SourceState> } | undefined =
-    (automaticSetting?.globalValue ?? automaticSetting?.defaultValue ?? true) ? { attempted: new WeakSet<SourceState>() } : undefined;
+  const sources = new PreviewSources();
+  let automatic = false;
+  try {
+    automatic = userSetting("automatic");
+  } catch (error) {
+    reportError(error, 0);
+  }
+  const refreshControls = registerTranslationControls(context, () => automatic);
+  let routing: AbortController | undefined;
+  let active: TranslationRequest | undefined;
   let automaticTimer: NodeJS.Timeout | undefined;
-  let automaticPending = false;
-  let lastResolvedSource: SourceState | undefined;
-  const scheduleAutomatic = (): void => {
+  let refreshTimer: NodeJS.Timeout | undefined;
+  let pending: "automatic" | "retry" | undefined;
+
+  function reportError(error: unknown, completed: number): void {
+    const message = error instanceof Error ? error.message : "Translation failed. Please try again.";
+    const detail = completed ? `${message} Kept translations for ${completed} completed paragraphs.` : message;
+    if (error instanceof TranslationAuthenticationError) {
+      void vscode.window.showErrorMessage(detail, "Configure AI Provider").then(action => {
+        if (action && !disposed) void vscode.commands.executeCommand("translationReview.configure");
+      });
+    } else {
+      void vscode.window.showErrorMessage(detail);
+    }
+  }
+
+  function scheduleAutomatic(): void {
     if (!automatic || disposed) return;
     clearTimeout(automaticTimer);
     automaticTimer = setTimeout(() => {
       automaticTimer = undefined;
-      if (routes.size) {
-        automaticPending = true;
-        return;
-      }
-      automaticPending = false;
-      void translate(undefined);
+      void translate();
     }, 150);
-  };
-  const observePreview = (): void => {
-    if (!routes.size) scheduleAutomatic();
-  };
+  }
 
-  const refresh = (): void => {
-    if (!disposed) {
-      void vscode.commands.executeCommand("markdown.preview.refresh").then(undefined, () => {
-        void vscode.window.showErrorMessage("Could not refresh the built-in Markdown preview. Please reopen it.");
-      });
-    }
-  };
-  const invalidate = (uri: string): void => {
-    requests.get(uri)?.controller.abort();
-    requests.delete(uri);
-    sources.delete(uri);
-  };
-  const invalidateAll = (): void => {
-    for (const controller of routes.values()) {
-      controller.abort();
-    }
-    for (const uri of new Set([...sources.keys(), ...requests.keys()])) {
-      invalidate(uri);
-    }
+  function scheduleRefresh(): void {
+    refreshTimer ??= setTimeout(refresh, 200);
+  }
+
+  function refresh(): void {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    if (disposed) return;
+    void vscode.commands.executeCommand("markdown.preview.refresh").then(undefined, () => {
+      void vscode.window.showErrorMessage("Could not refresh the built-in Markdown preview. Please reopen it.");
+    });
+  }
+
+  function reset(): void {
+    clearTimeout(automaticTimer);
+    pending = undefined;
+    routing?.abort();
+    active?.controller.abort();
+    sources.clear();
     refresh();
     scheduleAutomatic();
-  };
-  const isCurrent = (request: TranslationRequest): boolean => {
-    return !disposed && !request.controller.signal.aborted && !request.document.isClosed
-      && request.document.version === request.version
-      && requests.get(request.document.uri.toString()) === request;
-  };
-  const lookup = (uri: string, paragraphs: readonly Paragraph[]): ReadonlyMap<string, string> | undefined => {
-    if (disposed) {
-      return undefined;
+  }
+
+  function lookup(uri: string, paragraphs: readonly Paragraph[]): ReadonlyMap<string, string> | undefined {
+    const document = vscode.workspace.textDocuments.find(candidate => !candidate.isClosed && candidate.uri.toString() === uri);
+    if (!document) return undefined;
+    const snapshot = sources.capture(document, paragraphs);
+    if (active?.document === document) {
+      if (isCurrent(active)) return snapshot.translations;
+      active.controller.abort();
     }
-    const document = vscode.workspace.textDocuments.find((candidate) => !candidate.isClosed && candidate.uri.toString() === uri);
-    if (!document) {
-      invalidate(uri);
-      return undefined;
+    // 动态预览可在同名文件间导航，标签和焦点均不变。渲染只触发检查，发请求前仍核实当前源文件。
+    const preview = activePreview();
+    const dynamic = preview?.input instanceof vscode.TabInputWebview;
+    const selected = preview?.input instanceof vscode.TabInputCustom && preview.input.uri.toString() === uri;
+    if ((dynamic && active) || ((dynamic || selected) && snapshot.status === "ready")) scheduleAutomatic();
+    return snapshot.translations;
+  }
+
+  function isCurrent(request: TranslationRequest): boolean {
+    return active === request && !request.controller.signal.aborted
+      && !request.document.isClosed && request.document.version === request.version
+      && (!request.snapshot || request.snapshot === sources.current(request.document));
+  }
+
+  async function translateSnapshot(request: TranslationRequest, source: Snapshot): Promise<void> {
+    const { controller } = request;
+    if (!source.paragraphs.length) {
+      source.status = "complete";
+      return;
     }
-    let source = sources.get(uri);
-    if (source && (source.document !== document || source.version !== document.version
-      || source.paragraphs.length !== paragraphs.length
-      || source.paragraphs.some((paragraph, index) => paragraph.id !== paragraphs[index].id || paragraph.text !== paragraphs[index].text || paragraph.formatting !== paragraphs[index].formatting))) {
-      invalidate(uri);
-      source = undefined;
-    }
-    if (!source) {
-      source = { document, version: document.version, paragraphs: paragraphs.map((paragraph) => ({ ...paragraph })), translations: new Map() };
-      sources.set(uri, source);
-    }
-    if (source !== lastResolvedSource) scheduleAutomatic();
-    rendered.fire(uri);
-    return source.translations;
-  };
-  const waitForSnapshot = (request: TranslationRequest): Promise<SourceState | undefined> => {
-    const uri = request.document.uri.toString();
-    const existing = sources.get(uri);
-    if (existing && existing.document === request.document && existing.version === request.version) {
-      return Promise.resolve(existing);
-    }
-    return new Promise((resolve, reject) => {
-      const finish = (source: SourceState | undefined, error?: Error): void => {
-        clearTimeout(timer);
-        listener.dispose();
-        request.controller.signal.removeEventListener("abort", cancel);
-        if (error) {
-          reject(error);
-        } else {
-          resolve(source);
-        }
-      };
-      const listener = rendered.event((renderedUri) => {
-        if (renderedUri !== uri) {
-          return;
-        }
-        const source = sources.get(uri);
-        if (isCurrent(request) && source?.document === request.document && source.version === request.version) {
-          finish(source);
-        }
-      });
-      const cancel = (): void => finish(undefined);
-      const timer = setTimeout(() => finish(undefined, new Error("The current Markdown preview is not ready. Wait for it to load, then toggle automatic translation off and on.")), 5_000);
-      request.controller.signal.addEventListener("abort", cancel, { once: true });
-      if (!isCurrent(request)) {
-        finish(undefined);
-        return;
-      }
-      void vscode.commands.executeCommand("markdown.preview.refresh").then(undefined, () => {
-        finish(undefined, new Error("Could not refresh the built-in Markdown preview. Reopen it and try again."));
-      });
+    const settings = readSettings();
+    const { findTargetLanguageTexts } = await import("./languageDetection.mjs");
+    if (!isCurrent(request)) return;
+    const skipped = findTargetLanguageTexts(source.paragraphs.map(item => item.text), settings.targetLanguage);
+    const paragraphs = source.paragraphs.filter(item => {
+      if (!skipped.has(item.text)) return !source.translations.has(item.id);
+      // 编辑可改变短标题的语言判断，清掉已不应显示的缓存。
+      if (source.translations.delete(item.id)) scheduleRefresh();
+      return false;
     });
-  };
-  const translate = async (value: unknown): Promise<void> => {
-    const session = automatic;
-    if (!session || disposed) return;
-    if (!vscode.workspace.isTrusted) {
-      await vscode.window.showErrorMessage("Trust this workspace before using translation services.");
+    if (!paragraphs.length) {
+      source.status = "complete";
       return;
     }
-    const group = vscode.window.tabGroups.activeTabGroup;
-    const tab = group.activeTab;
-    if (!tab) {
-      return;
-    }
-    if (!((tab.input instanceof vscode.TabInputWebview && tab.input.viewType === "mainThreadWebview-markdown.preview")
-      || (tab.input instanceof vscode.TabInputCustom && tab.input.viewType === "vscode.markdown.preview.editor"))) return;
-    if (routes.size) {
-      automaticPending = true;
-      return;
-    }
-    const preview: NativePreview = { tab, group, input: tab.input, label: tab.label };
-    const controller = new AbortController();
-    routes.set(tab, controller);
-    let request: TranslationRequest | undefined;
-    try {
-      const guardPreview = (): void => {
-        if (!previewExists(preview)) {
-          controller.abort();
-        }
+
+    const total = paragraphs.length;
+    await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification, title: "Translating Markdown Preview", cancellable: true,
+    }, async (progress, token) => {
+      const pause = () => {
+        if (!isCurrent(request)) return;
+        source.status = "paused";
+        controller.abort();
       };
-      const routingListeners = [
-        vscode.window.tabGroups.onDidChangeTabs(guardPreview),
-        vscode.window.tabGroups.onDidChangeTabGroups(guardPreview),
-      ];
-      let document: vscode.TextDocument | undefined;
+      const cancellation = token.onCancellationRequested(pause);
       try {
-        document = await resolveSource(preview, value, controller.signal);
-      } finally {
-        for (const listener of routingListeners) {
-          listener.dispose();
-        }
-      }
-      if (routes.get(tab) === controller) routes.delete(tab);
-      if (!document || automatic !== session || disposed || controller.signal.aborted || !previewIsActive(preview) || document.isClosed) {
-        return;
-      }
-      const uri = document.uri.toString();
-      for (const [otherUri, other] of requests) {
-        if (otherUri !== uri) other.controller.abort();
-      }
-      const snapshot = sources.get(uri);
-      lastResolvedSource = snapshot;
-      if (snapshot && session.attempted.has(snapshot)) return;
-      const existing = requests.get(uri);
-      if (existing?.document === document && existing.version === document.version && !existing.controller.signal.aborted) {
-        return;
-      }
-      existing?.controller.abort();
-      const source = vscode.workspace.getConfiguration("translationReview").get<string>("source", "ai");
-      if (source !== "ai" && source !== "google") throw new Error("Select a valid translation source: AI Provider or Google Translate.");
-      const current: TranslationRequest = { document, version: document.version, settings: readSettings(), source, controller };
-      request = current;
-      requests.set(uri, current);
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Translating Markdown Preview", cancellable: true }, async (progress, token) => {
-        const cancellation = token.onCancellationRequested(() => controller.abort());
-        try {
-          if (token.isCancellationRequested || !isCurrent(current)) {
+        if (token.isCancellationRequested) pause();
+        if (!isCurrent(request)) return;
+        let completed = 0;
+        progress.report({ message: `0 / ${total}` });
+        const publish = (translations: ReadonlyMap<string, string>): void => {
+          if (!isCurrent(request)) {
             controller.abort();
             return;
           }
-          progress.report({ message: "Reading the current preview..." });
-          const source = await waitForSnapshot(current);
-          if (!source || !isCurrent(current) || sources.get(uri) !== source) {
-            return;
-          }
-          lastResolvedSource = source;
-          if (session.attempted.has(source)) return;
-          session.attempted.add(source);
-          const targetLanguageTexts = findTargetLanguageTexts(source.paragraphs.map(paragraph => paragraph.text), current.settings.targetLanguage);
-          const paragraphs = source.paragraphs.filter((paragraph) =>
-            !source.translations.has(paragraph.id) && !targetLanguageTexts.has(paragraph.text));
-          if (!paragraphs.length) {
-            return;
-          }
-          const total = paragraphs.length;
-          let completed = 0;
-          progress.report({ message: `0 / ${total}` });
-          const publish = (translations: ReadonlyMap<string, string>): void => {
-            if (!isCurrent(current) || sources.get(uri) !== source) {
-              controller.abort();
-              return;
-            }
-            for (const [id, text] of translations) source.translations.set(id, text);
-            completed += translations.size;
-            progress.report({ increment: 100 * translations.size / total, message: `${completed} / ${total}` });
-            refresh();
-          };
-          if (current.source === "google") {
-            await translateFreeSegments(paragraphs, current.settings.targetLanguage, controller.signal, publish);
-          } else {
-            await translateSegments(paragraphs, current.settings, current.settings.apiKey, controller.signal, publish);
-          }
-          if (isCurrent(current) && sources.get(uri) === source) {
-            void vscode.window.showInformationMessage(`Translation complete. Translated ${total} paragraphs.`);
-          }
-        } finally {
-          cancellation.dispose();
-        }
-      });
-    } catch (error) {
-      if (!disposed && !controller.signal.aborted && (!request || isCurrent(request))) {
-        const completed = request ? sources.get(request.document.uri.toString())?.translations.size ?? 0 : 0;
-        const message = error instanceof Error ? error.message : "Translation failed. Please try again.";
-        const detail = completed ? `${message} Kept translations for ${completed} completed paragraphs.` : message;
-        if (error instanceof TranslationAuthenticationError && request?.source === "ai") {
-          void vscode.window.showErrorMessage(detail, "Configure AI Provider").then(async (action) => {
-            if (action === "Configure AI Provider" && !disposed) {
-              await vscode.commands.executeCommand("translationReview.configure");
-            }
-          });
+          for (const [id, text] of translations) source.translations.set(id, text);
+          completed += translations.size;
+          progress.report({ increment: 100 * translations.size / total, message: `${completed} / ${total}` });
+          scheduleRefresh();
+        };
+        if (settings.source === "google") {
+          await translateFreeSegments(paragraphs, settings.targetLanguage, controller.signal, publish);
         } else {
-          await vscode.window.showErrorMessage(detail);
+          await translateSegments(paragraphs, settings, settings.apiKey, controller.signal, publish);
         }
+        if (isCurrent(request)) source.status = "complete";
+      } finally {
+        cancellation.dispose();
       }
-    } finally {
-      if (routes.get(tab) === controller) {
-        routes.delete(tab);
-      }
-      if (request && requests.get(request.document.uri.toString()) === request) {
-        requests.delete(request.document.uri.toString());
-      }
-      if (automaticPending) scheduleAutomatic();
-    }
-  };
-  const toggleTranslation = async (value: unknown): Promise<void> => {
-    if (automatic) {
-      automatic = undefined;
-      clearTimeout(automaticTimer);
-      automaticPending = false;
-      invalidateAll();
-      lastResolvedSource = undefined;
-      await vscode.commands.executeCommand("setContext", "translationReview.automatic", false);
-      return;
-    }
-    if (!vscode.workspace.isTrusted) {
-      await vscode.window.showErrorMessage("Trust this workspace before using translation services.");
-      return;
-    }
-    const session = { attempted: new WeakSet<SourceState>() };
-    automatic = session;
-    await vscode.commands.executeCommand("setContext", "translationReview.automatic", true);
-    if (automatic === session) await translate(value);
-  };
-  void vscode.commands.executeCommand("setContext", "translationReview.automatic", automatic !== undefined);
+    });
+  }
 
+  async function translate(value?: unknown, retry = false): Promise<void> {
+    if (!automatic || disposed || !vscode.workspace.isTrusted) return;
+    if (routing) {
+      if (retry) pending = "retry";
+      else pending ??= "automatic";
+      return;
+    }
+    const preview = activePreview();
+    if (!preview) return;
+    const controller = new AbortController();
+    routing = controller;
+    let document: vscode.TextDocument | undefined;
+    try {
+      document = await resolvePreviewSource(preview, value, controller);
+    } catch (error) {
+      if (!controller.signal.aborted) reportError(error, 0);
+    } finally {
+      routing = undefined;
+    }
+    retry ||= pending === "retry";
+    if (pending === "automatic" || activePreview()?.tab !== preview.tab) scheduleAutomatic();
+    pending = undefined;
+    if (!document || controller.signal.aborted) return;
+
+    if (active?.document === document && isCurrent(active)) {
+      if (retry) void vscode.window.showInformationMessage("Translation is already in progress for this preview.");
+      return;
+    }
+    active?.controller.abort();
+    const existing = sources.current(document);
+    if (existing?.status === "complete") {
+      if (retry) void vscode.window.showInformationMessage("There are no unfinished translations in this preview.");
+      return;
+    }
+    if (existing?.status === "paused" && !retry) return;
+
+    const request: TranslationRequest = { document, version: document.version, controller };
+    active = request;
+    try {
+      const source = await sources.read(document, controller.signal);
+      request.snapshot = source;
+      if (!source || !isCurrent(request)) return;
+      source.status = "ready";
+      await translateSnapshot(request, source);
+    } catch (error) {
+      if (!isCurrent(request)) return;
+      if (request.snapshot) request.snapshot.status = "paused";
+      reportError(error, request.snapshot?.translations.size ?? 0);
+    } finally {
+      if (active === request) {
+        active = undefined;
+        if (refreshTimer) refresh();
+      }
+    }
+  }
+
+  async function setAutomatic(enabled: boolean, value?: unknown): Promise<void> {
+    if (automatic === enabled || disposed) return;
+    if (enabled && !vscode.workspace.isTrusted) {
+      void vscode.window.showErrorMessage("Trust this workspace before using translation services.");
+      return;
+    }
+    automatic = enabled;
+    refreshControls();
+    if (!enabled) reset();
+    await vscode.commands.executeCommand("setContext", "translationReview.automatic", enabled);
+    if (enabled) await translate(value);
+  }
+
+  // 确认动态预览源文件时会暂时切换标签页，忽略由此产生的焦点事件。
+  function observePreview(): void {
+    if (!routing) scheduleAutomatic();
+  }
+
+  void vscode.commands.executeCommand("setContext", "translationReview.automatic", automatic);
   context.subscriptions.push(
-    rendered,
-    vscode.commands.registerCommand("translationReview.translate", toggleTranslation),
-    vscode.commands.registerCommand("translationReview.disableAutomatic", toggleTranslation),
+    sources,
+    vscode.commands.registerCommand("translationReview.translate", value => setAutomatic(true, value)),
+    vscode.commands.registerCommand("translationReview.disableAutomatic", () => setAutomatic(false)),
+    vscode.commands.registerCommand("translationReview.retry", () => translate(undefined, true)),
     vscode.window.tabGroups.onDidChangeTabs(observePreview),
     vscode.window.tabGroups.onDidChangeTabGroups(observePreview),
-    vscode.workspace.onDidChangeTextDocument((event) => {
-      const uri = event.document.uri.toString();
-      const source = sources.get(uri);
-      const request = requests.get(uri);
-      if ((source && source.version !== event.document.version) || (request && request.version !== event.document.version)) {
-        invalidate(uri);
-        refresh();
-        scheduleAutomatic();
-      }
+    vscode.workspace.onDidChangeTextDocument(({ document }) => {
+      if (active?.document === document && document.version !== active.version) active.controller.abort();
     }),
-    vscode.workspace.onDidCloseTextDocument((document) => {
-      invalidate(document.uri.toString());
+    vscode.workspace.onDidCloseTextDocument(document => {
+      if (active?.document === document) active.controller.abort();
+      sources.forget(document);
     }),
-    vscode.workspace.onDidChangeConfiguration((event) => {
-      if (["source", "endpoint", "model", "apiKey", "targetLanguage"].some((key) => event.affectsConfiguration(`translationReview.${key}`))) {
-        invalidateAll();
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (["source", "endpoint", "model", "apiKey", "targetLanguage"].some(key => event.affectsConfiguration(`translationReview.${key}`))) {
+        reset();
       }
     }),
     new vscode.Disposable(() => {
       disposed = true;
-      automatic = undefined;
-      clearTimeout(automaticTimer);
-      invalidateAll();
-      sources.clear();
-      routes.clear();
+      reset();
     }),
   );
   scheduleAutomatic();
-  return { extendMarkdownIt: (md: MarkdownIt): MarkdownIt => extendMarkdownIt(md, lookup) };
+  return { extendMarkdownIt: md => extendMarkdownIt(md, lookup, () => automatic && !disposed) };
 }

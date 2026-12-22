@@ -52,15 +52,22 @@
         "icon": {
           "light": "media/eye-blue-light.svg",
           "dark": "media/eye-blue-dark.svg"
-        }
+        },
+        "enablement": "!translationReview.automatic"
       },
       {
         "command": "translationReview.disableAutomatic",
-        "title": "MarkDown Preview Translate: Disable Automatic Translation (Enabled)",
+        "title": "MarkDown Preview Translate: Disable Automatic Translation",
         "icon": {
           "light": "media/eye-red-light.svg",
           "dark": "media/eye-red-dark.svg"
-        }
+        },
+        "enablement": "translationReview.automatic"
+      },
+      {
+        "command": "translationReview.retry",
+        "title": "MarkDown Preview Translate: Retry Unfinished Translations",
+        "enablement": "(activeWebviewPanelId == 'markdown.preview' || activeCustomEditorId == 'vscode.markdown.preview.editor') && !activeCustomEditorTextDiff && translationReview.automatic"
       },
       {
         "command": "translationReview.configure",
@@ -86,6 +93,25 @@
           "command": "translationReview.disableAutomatic",
           "when": "(activeWebviewPanelId == 'markdown.preview' || activeCustomEditorId == 'vscode.markdown.preview.editor') && !activeCustomEditorTextDiff && translationReview.automatic",
           "group": "navigation@1"
+        },
+        {
+          "command": "translationReview.retry",
+          "when": "(activeWebviewPanelId == 'markdown.preview' || activeCustomEditorId == 'vscode.markdown.preview.editor') && !activeCustomEditorTextDiff && translationReview.automatic",
+          "group": "translation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "translationReview.translate",
+          "when": "!translationReview.automatic"
+        },
+        {
+          "command": "translationReview.disableAutomatic",
+          "when": "translationReview.automatic"
+        },
+        {
+          "command": "translationReview.retry",
+          "when": "(activeWebviewPanelId == 'markdown.preview' || activeCustomEditorId == 'vscode.markdown.preview.editor') && !activeCustomEditorTextDiff && translationReview.automatic"
         }
       ]
     },
@@ -128,7 +154,7 @@
           "type": "string",
           "default": "",
           "scope": "application",
-          "description": "API key for the configured AI endpoint. Stored as plain text in your user settings, not in secure storage. Update or clear it when changing providers. Leave blank for services that do not require a key. Google Translate does not use this value."
+          "description": "API key for the AI endpoint, stored as plain text in User Settings. Clear it before switching endpoints. The default OpenAI service requires a key. Leave blank for services without authentication. Google Translate never uses this value."
         },
         "translationReview.targetLanguage": {
           "type": "string",
@@ -144,8 +170,10 @@
     "build": "node esbuild.mjs --production",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build",
     "test": "tsx --test test/*.test.ts",
-    "package": "vsce package"
+    "package": "vsce package",
+    "check": "npm run typecheck && npm test"
   },
   "dependencies": {
     "eld": "^2.1.1",

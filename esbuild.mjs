@@ -7,6 +7,7 @@ const options = {
   platform: "node",
   format: "cjs",
   target: "node20",
+  charset: "utf8",
   outfile: "dist/extension.js",
   external: ["vscode"],
   sourcemap: !process.argv.includes("--production"),

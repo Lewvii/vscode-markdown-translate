@@ -274,3 +274,13 @@ test("a later batch failure retains earlier publications and cancels the remaini
   assert.equal(provider.active, 0);
   assert.deepEqual([...published], [[completedId, `译文 ${completedId}`]]);
 });
+
+test("末批输入无效时不会提前发送其他批次", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 500 }));
+  const configuration = { ...settings, endpoint: "https://example.org/v1/chat/completions" };
+  for (const text of ["  ", "broken ⟦FORMAT_0⟧", "broken \uD800"]) {
+    const segments = [...longDocument(), segment("last", text)];
+    await assert.rejects(translateSegments(segments, configuration, "", new AbortController().signal, () => assert.fail()));
+    assert.equal(fetch.mock.callCount(), 0);
+  }
+});
