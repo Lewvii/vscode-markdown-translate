@@ -60,6 +60,27 @@ const manifest = process.env.npm_package_json ?? require("node:module").findPack
 const defaults = JSON.parse(readFileSync(manifest, "utf8")).contributes.configuration.properties;
 const load = compileFunction(readFileSync(entry, "utf8"), ["require", "module", "exports"]);
 
+type QuickPickItem = { label: string; description?: string; detail?: string; kind?: number; picked?: boolean; code?: string; source?: string };
+type QuickPickCall = { items: QuickPickItem[]; options: Record<string, unknown> };
+type StatusBarState = {
+  text?: string;
+  tooltip?: unknown;
+  command?: string;
+  name?: string;
+  accessibilityInformation?: { label: string };
+  visible: boolean;
+  show(): void;
+  hide(): void;
+  dispose(): void;
+};
+
+class MarkdownString {
+  value = "";
+  isTrusted?: boolean | { readonly enabledCommands: readonly string[] };
+  appendText(text: string) { this.value += text; }
+  appendMarkdown(markdown: string) { this.value += markdown; }
+}
+
 function preview(t: TestContext, automatic = true) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const subscriptions: Disposable[] = [];
@@ -76,6 +97,16 @@ function preview(t: TestContext, automatic = true) {
   const visibleTextEditors: { document: Document; viewColumn: number }[] = [];
   const errors: string[] = [];
   const notices: string[] = [];
+  const openedSettings: string[] = [];
+  const quickPicks: QuickPickCall[] = [];
+  let pickHandler: ((items: QuickPickItem[], options: Record<string, unknown>) => QuickPickItem | undefined) | undefined;
+  let inputHandler: ((options: Record<string, unknown>) => string | undefined) | undefined;
+  const statusBar: StatusBarState = {
+    visible: false,
+    show() { this.visible = true; },
+    hide() { this.visible = false; },
+    dispose() { this.visible = false; },
+  };
   const sent: string[] = [];
   let refreshes = 0;
   let progress: CancellationTokenSource | undefined;
@@ -88,14 +119,16 @@ function preview(t: TestContext, automatic = true) {
   });
   const host = {
     Disposable, EventEmitter, Uri, TabInputCustom, TabInputText, TabInputWebview,
-    CancellationTokenSource, StatusBarAlignment: {}, ProgressLocation: {},
-    MarkdownString: class { appendText() {} appendMarkdown() {} },
+    CancellationTokenSource, StatusBarAlignment: { Left: 1, Right: 2 }, ProgressLocation: {},
+    QuickPickItemKind: { Separator: -1, Default: 0 },
+    ConfigurationTarget: { Global: 1 },
+    MarkdownString,
     commands: {
       registerCommand(name: string, handler: () => Promise<void>) {
         commands.set(name, handler);
         return new Disposable(() => commands.delete(name));
       },
-      async executeCommand(name: string, index: number): Promise<unknown> {
+      async executeCommand(name: string, arg?: unknown): Promise<unknown> {
         if (name === "markdown.showSource") {
           assert(dynamicSource);
           const editor = { document: dynamicSource, viewColumn: group.viewColumn };
@@ -105,14 +138,20 @@ function preview(t: TestContext, automatic = true) {
           return editor;
         }
         if (name === "workbench.action.openEditorAtIndex") {
-          group.activeTab = group.tabs[index];
+          group.activeTab = group.tabs[arg as number];
           tabs.fire();
+          return;
+        }
+        if (name === "workbench.action.openSettings") {
+          openedSettings.push(String(arg ?? ""));
           return;
         }
         if (name === "markdown.preview.refresh") {
           refreshes++;
           for (const document of documents) render(document);
         } else if (name !== "setContext") {
+          const handler = commands.get(name);
+          if (handler) return handler();
           assert.fail(`意外命令 ${name}`);
         }
         return undefined;
@@ -120,12 +159,19 @@ function preview(t: TestContext, automatic = true) {
     },
     window: {
       visibleTextEditors,
-      createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+      createStatusBarItem: () => statusBar,
       onDidChangeActiveTextEditor: tabs.event,
       tabGroups: { activeTabGroup: group, all: [group], onDidChangeTabs: tabs.event, onDidChangeTabGroups: tabs.event },
       withProgress: (_options: unknown, run: (reporter: unknown, token: unknown) => Promise<void>) => {
         progress = new CancellationTokenSource();
         return run({ report() {} }, progress.token);
+      },
+      async showQuickPick(items: QuickPickItem[], options: Record<string, unknown>) {
+        quickPicks.push({ items, options });
+        return pickHandler?.(items, options);
+      },
+      async showInputBox(options: Record<string, unknown>) {
+        return inputHandler?.(options);
       },
       async showErrorMessage(message: string) { errors.push(message); },
       async showInformationMessage(message: string) { notices.push(message); },
@@ -138,6 +184,10 @@ function preview(t: TestContext, automatic = true) {
           globalValue: settings.get(key),
           defaultValue: defaults[`translationReview.${key}`].default,
         }),
+        async update(key: string, value: unknown) {
+          settings.set(key, value);
+          config.fire({ affectsConfiguration: name => name === `translationReview.${key}` });
+        },
       }),
       openTextDocument: async (uri: Uri) => documents.find(document => document.uri === uri),
       onDidOpenTextDocument: new EventEmitter<Document>().event,
@@ -160,9 +210,11 @@ function preview(t: TestContext, automatic = true) {
     return render(document);
   }
   return {
-    sent, errors, notices, render, focus,
+    sent, errors, notices, statusBar, openedSettings, quickPicks, render, focus,
     get refreshes() { return refreshes; },
     setResponse(handler: typeof respond) { respond = handler; },
+    setQuickPick(handler: typeof pickHandler) { pickHandler = handler; },
+    setInputBox(handler: typeof inputHandler) { inputHandler = handler; },
     cancel() { progress?.cancel(); },
     navigate(document: Document) {
       dynamicSource = document;
@@ -195,7 +247,7 @@ function preview(t: TestContext, automatic = true) {
       edits.fire({ document });
       return render(document);
     },
-    configure(key: string, value: string) {
+    configure(key: string, value: unknown) {
       settings.set(key, value);
       config.fire({ affectsConfiguration: name => name === `translationReview.${key}` });
     },
@@ -422,4 +474,114 @@ test("动态预览返回已完成的同名页面时停止上一页的请求", as
   assert.equal(current.aborted, true);
   assert.deepEqual(app.sent, ["First", "Second"]);
   assert.deepEqual(app.errors, []);
+});
+
+test("状态栏显示紧凑短码并实时反映翻译中、暂停、AI 模型与停用状态", async t => {
+  const app = preview(t);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  app.setResponse(async (text, signal) => {
+    if (text === "Slow") {
+      await new Promise<void>((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+        void gate.then(resolve);
+      });
+    }
+    return Response.json([[[`译文 ${text}`]]]);
+  });
+
+  const doc = app.open("Slow");
+  assert.equal(app.statusBar.visible, true);
+  assert.equal(app.statusBar.text, "$(globe) zh-CN");
+  await app.settle();
+  assert.equal(app.statusBar.text, "$(loading~spin) zh-CN");
+
+  app.cancel();
+  await setImmediate();
+  assert.equal(app.statusBar.text, "$(debug-pause) zh-CN");
+  const pausedTooltip = app.statusBar.tooltip as MarkdownString;
+  assert.match(pausedTooltip.value, /Paused/);
+  assert.match(pausedTooltip.value, /\[Retry unfinished\]\(command:translationReview\.retry\)/);
+  assert.deepEqual((pausedTooltip.isTrusted as { enabledCommands: string[] }).enabledCommands, [
+    "translationReview.selectTargetLanguage",
+    "translationReview.selectSource",
+    "translationReview.disableAutomatic",
+    "translationReview.retry",
+  ]);
+
+  // 编辑暂停文档后状态立即恢复，重新翻译完成后回到就绪图标
+  release();
+  app.edit(doc, "Fast");
+  assert.equal(app.statusBar.text, "$(globe) zh-CN");
+  await app.settle();
+  assert.equal(app.statusBar.text, "$(globe) zh-CN");
+
+  // 切换到 AI 显示 sparkle 与模型名，不泄露 apiKey
+  app.configure("apiKey", "sk-secret-do-not-leak");
+  app.configure("source", "ai");
+  assert.equal(app.statusBar.text, "$(sparkle) zh-CN");
+  const aiTooltip = app.statusBar.tooltip as MarkdownString;
+  assert.match(aiTooltip.value, /AI Provider \(gpt-6-luna\)/);
+  assert.doesNotMatch(aiTooltip.value, /sk-secret-do-not-leak/);
+  assert.match(aiTooltip.value, /\[AI Settings\]\(command:translationReview\.configure\)/);
+
+  // 停用时显示 eye-closed 并提供 Enable 快捷入口
+  await app.command("disableAutomatic");
+  assert.equal(app.statusBar.text, "$(eye-closed) zh-CN");
+  const disabledTooltip = app.statusBar.tooltip as MarkdownString;
+  assert.match(disabledTooltip.value, /\[Enable\]\(command:translationReview\.translate\)/);
+  assert.doesNotMatch(disabledTooltip.value, /command:translationReview\.retry/);
+
+  // 设置损坏时回退到警告提示并指向配置页
+  app.configure("targetLanguage", 123);
+  assert.equal(app.statusBar.text, "$(warning) Translation settings");
+  assert.equal(app.statusBar.command, "translationReview.configure");
+});
+
+test("语言选择器按当前/常用/全部无重复分组且支持代码搜索", async t => {
+  const app = preview(t, false);
+  app.setQuickPick((items, options) => {
+    assert.equal(options.matchOnDescription, true);
+    const separators = items.filter(item => item.kind === -1).map(item => item.label);
+    assert.deepEqual(separators, ["Current", "Common", "All languages"]);
+    const codes = items.filter(item => item.kind !== -1).map(item => item.code);
+    assert.equal(codes[0], "zh-CN");
+    assert.equal(new Set(codes).size, codes.length);
+    return items.find(item => item.code === "ja");
+  });
+  await app.command("selectTargetLanguage");
+  assert.equal(app.statusBar.text, "$(eye-closed) ja");
+
+  // AI 模式才展示 Custom language 入口，支持自定义输入
+  app.configure("source", "ai");
+  app.setQuickPick(items => {
+    const separators = items.filter(item => item.kind === -1).map(item => item.label);
+    assert.deepEqual(separators, ["Current", "Common", "All languages", "Custom"]);
+    return items.find(item => item.code === "__custom__");
+  });
+  app.setInputBox(() => "Classical Chinese");
+  await app.command("selectTargetLanguage");
+  assert.equal(app.statusBar.text, "$(eye-closed) Classical Chinese");
+});
+
+test("切到 AI 时仅在配置未完成时自动打开设置页", async t => {
+  const app = preview(t, false);
+  app.setQuickPick(items => items.find(item => item.source === "ai"));
+
+  // 默认 OpenAI 缺 apiKey -> 自动打开设置页
+  await app.command("selectSource");
+  assert.deepEqual(app.openedSettings, ["translationReview"]);
+
+  // 切回 Google，再填好 apiKey 后切到 AI -> 静默切换不弹设置页
+  app.configure("source", "google");
+  app.configure("apiKey", "sk-ready");
+  await app.command("selectSource");
+  assert.deepEqual(app.openedSettings, ["translationReview"]);
+
+  // 本地服务免密且有模型 -> 同样静默切换
+  app.configure("source", "google");
+  app.configure("endpoint", "http://localhost:11434/v1/chat/completions");
+  app.configure("apiKey", "");
+  await app.command("selectSource");
+  assert.deepEqual(app.openedSettings, ["translationReview"]);
 });

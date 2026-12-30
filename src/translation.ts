@@ -40,15 +40,23 @@ function httpError(status: number): Error {
   return new Error(`The translation service returned HTTP ${status}. Check the service configuration.`);
 }
 
-export function prepareTranslation(segments: readonly TranslationSegment[], settings: TranslationSettings, apiKey: string) {
+export function validateAiProviderSettings(
+  settings: Pick<TranslationSettings, "endpoint" | "model">,
+  apiKey: string,
+): URL {
   const endpoint = new URL(normalizeEndpoint(settings.endpoint));
-  const model = settings.model.trim();
-  const targetLanguage = settings.targetLanguage.trim();
-  if (!model) throw new Error("Set a translation model first.");
-  if (!targetLanguage) throw new Error("Set a target language first.");
+  if (!settings.model.trim()) throw new Error("Set a translation model first.");
   if (endpoint.hostname === "api.openai.com" && !apiKey.trim()) {
     throw new TranslationAuthenticationError("Set an OpenAI API key or choose a different translation source. No text was sent.");
   }
+  return endpoint;
+}
+
+export function prepareTranslation(segments: readonly TranslationSegment[], settings: TranslationSettings, apiKey: string) {
+  const endpoint = validateAiProviderSettings(settings, apiKey);
+  const model = settings.model.trim();
+  const targetLanguage = settings.targetLanguage.trim();
+  if (!targetLanguage) throw new Error("Set a target language first.");
   validateSegments(segments);
 
   const headers: Record<string, string> = { "Content-Type": "application/json" };

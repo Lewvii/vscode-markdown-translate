@@ -8,7 +8,7 @@ import { extendMarkdownIt, type Paragraph } from "./paragraphs";
 import { PreviewSources, type Snapshot } from "./previewSources";
 import { TranslationAuthenticationError } from "./translation";
 import { translateSegments } from "./translationBatches";
-import { registerTranslationControls } from "./translationControls";
+import { registerTranslationControls, type TranslationControlState } from "./translationControls";
 
 type MarkdownExtension = { extendMarkdownIt(md: MarkdownIt): MarkdownIt };
 type TranslationRequest = {
@@ -27,12 +27,35 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
   } catch (error) {
     reportError(error, 0);
   }
-  const refreshControls = registerTranslationControls(context, () => automatic);
   let routing: AbortController | undefined;
   let active: TranslationRequest | undefined;
+  let dynamicDocument: { tab: vscode.Tab; document: vscode.TextDocument } | undefined;
   let automaticTimer: NodeJS.Timeout | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
   let pending: "automatic" | "retry" | undefined;
+
+  function activeDocument(): vscode.TextDocument | undefined {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    if (!tab) return undefined;
+    if (tab.input instanceof vscode.TabInputCustom || tab.input instanceof vscode.TabInputText) {
+      const uri = tab.input.uri.toString();
+      return vscode.workspace.textDocuments.find(candidate => !candidate.isClosed && candidate.uri.toString() === uri);
+    }
+    if (tab.input instanceof vscode.TabInputWebview && dynamicDocument?.tab === tab && !dynamicDocument.document.isClosed) {
+      return dynamicDocument.document;
+    }
+    return undefined;
+  }
+
+  function controlState(): TranslationControlState {
+    if (!automatic) return { kind: "disabled" };
+    const document = activeDocument();
+    if (active && (!document || active.document === document)) return { kind: "translating" };
+    if (document && sources.current(document)?.status === "paused") return { kind: "paused" };
+    return { kind: "idle" };
+  }
+
+  const refreshControls = registerTranslationControls(context, controlState);
 
   function reportError(error: unknown, completed: number): void {
     const message = error instanceof Error ? error.message : "Translation failed. Please try again.";
@@ -73,7 +96,9 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     pending = undefined;
     routing?.abort();
     active?.controller.abort();
+    dynamicDocument = undefined;
     sources.clear();
+    refreshControls();
     refresh();
     scheduleAutomatic();
   }
@@ -129,6 +154,7 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
         if (!isCurrent(request)) return;
         source.status = "paused";
         controller.abort();
+        refreshControls();
       };
       const cancellation = token.onCancellationRequested(pause);
       try {
@@ -151,7 +177,10 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
         } else {
           await translateSegments(paragraphs, settings, settings.apiKey, controller.signal, publish);
         }
-        if (isCurrent(request)) source.status = "complete";
+        if (isCurrent(request)) {
+          source.status = "complete";
+          refreshControls();
+        }
       } finally {
         cancellation.dispose();
       }
@@ -181,6 +210,10 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     if (pending === "automatic" || activePreview()?.tab !== preview.tab) scheduleAutomatic();
     pending = undefined;
     if (!document || controller.signal.aborted) return;
+    if (preview.input instanceof vscode.TabInputWebview) {
+      dynamicDocument = { tab: preview.tab, document };
+      refreshControls();
+    }
 
     if (active?.document === document && isCurrent(active)) {
       if (retry) void vscode.window.showInformationMessage("Translation is already in progress for this preview.");
@@ -196,6 +229,7 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
 
     const request: TranslationRequest = { document, version: document.version, controller };
     active = request;
+    refreshControls();
     try {
       const source = await sources.read(document, controller.signal);
       request.snapshot = source;
@@ -209,6 +243,7 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     } finally {
       if (active === request) {
         active = undefined;
+        refreshControls();
         if (refreshTimer) refresh();
       }
     }
@@ -242,10 +277,13 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     vscode.window.tabGroups.onDidChangeTabGroups(observePreview),
     vscode.workspace.onDidChangeTextDocument(({ document }) => {
       if (active?.document === document && document.version !== active.version) active.controller.abort();
+      refreshControls();
     }),
     vscode.workspace.onDidCloseTextDocument(document => {
       if (active?.document === document) active.controller.abort();
+      if (dynamicDocument?.document === document) dynamicDocument = undefined;
       sources.forget(document);
+      refreshControls();
     }),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (["source", "endpoint", "model", "apiKey", "targetLanguage"].some(key => event.affectsConfiguration(`translationReview.${key}`))) {
