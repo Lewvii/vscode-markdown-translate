@@ -49,19 +49,13 @@
       {
         "command": "translationReview.translate",
         "title": "MarkDown Preview Translate: Enable Automatic Translation",
-        "icon": {
-          "light": "media/eye-blue-light.svg",
-          "dark": "media/eye-blue-dark.svg"
-        },
+        "icon": "media/eye-blue.png",
         "enablement": "!translationReview.automatic"
       },
       {
         "command": "translationReview.disableAutomatic",
         "title": "MarkDown Preview Translate: Disable Automatic Translation",
-        "icon": {
-          "light": "media/eye-red-light.svg",
-          "dark": "media/eye-red-dark.svg"
-        },
+        "icon": "media/eye-red.png",
         "enablement": "translationReview.automatic"
       },
       {

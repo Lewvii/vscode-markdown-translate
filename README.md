@@ -28,8 +28,8 @@
 | --- | --- | --- |
 | 暂停当前任务 | 点击进度通知的取消按钮 | 保留已完成的译文，当前版本等待手动重试 |
 | 补译失败或取消的部分 | 聚焦对应预览，打开标题栏的 `…` 菜单，选择 **Retry Unfinished Translations** | 只请求当前文档尚未完成的段落 |
-| 只看原文 | 点击预览右上角的红色眼睛 | 关闭当前窗口的自动翻译，取消请求并清空窗口内所有译文 |
-| 重新开始 | 点击蓝色眼睛 | 恢复自动翻译，重新处理当前预览 |
+| 只看原文 | 点击预览右上角的红色眼睛（带斜线） | 关闭当前窗口的自动翻译，取消请求并清空窗口内所有译文 |
+| 重新开始 | 点击蓝色眼睛（无斜线） | 恢复自动翻译，重新处理当前预览 |
 | 每次启动都先看原文 | 在用户设置中关闭 `translationReview.automatic`，然后运行 `Developer: Reload Window` | 此后仍可用眼睛按钮临时开启 |
 
 命令面板中也可以搜索 `MarkDown Preview Translate`，选择 **Enable Automatic Translation**、**Disable Automatic Translation** 或 **Retry Unfinished Translations**。眼睛按钮只影响本次窗口会话。
@@ -77,20 +77,5 @@
 | 提示响应格式、段落 ID 或格式标记错误 | 确认模型能返回完整 JSON，保留所有 ID 和占位标记。输出被截断时可调整服务的输出上限。 |
 
 取消请求不能保证远端停止处理或计费。从旧版 **Translation Review** 或 **MarkDown Translate** 升级时，先禁用旧扩展。原有接口、模型和语言设置可继续使用。旧版 SecretStorage 中的密钥不会被读取或迁移，需要在用户设置中重新填写。
-
-## 本地开发
-
-建议使用与 GitHub Actions 一致的 Node.js 22。开发工具 `@vscode/vsce` 需要 Node.js 22 或更高版本。
-
-```sh
-npm ci
-npm run check
-```
-
-`npm run check` 依次执行类型检查、生产构建和测试。测试使用本地 HTTP 服务或模拟响应，不需要真实密钥。扩展入口测试从 `package.json` 的 `main` 加载构建产物，使用模拟的 VS Code 接口验证预览切换、缓存和取消。
-
-按 `F5` 启动扩展开发宿主。可以用两份同名 Markdown 文件验证链接跳转，编辑其中一段检查旧译文是否消失，再取消并重试任务。`npm run watch` 可持续构建，`npm run package` 在本地生成 VSIX。
-
-发布工作流由 `v*` 标签触发。它会校验标签与 `package.json` 版本一致，完成类型检查、构建和测试，再通过 OIDC 发布到 Marketplace。
 
 [更新记录](CHANGELOG.md) · [MIT 许可证](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.txt)
