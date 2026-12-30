@@ -94,7 +94,7 @@ test("does not invent a context for ambiguous standalone text or custom language
   assert.equal(findTargetLanguageTexts([`${english} ${french}`], "en").size, 0);
 });
 
-test("重复段落的每次出现都影响短标题的语言判断", async () => {
+test("every repeated paragraph counts toward the language of a short heading", async () => {
   const { findTargetLanguageTexts } = await detection;
   const heading = "API";
   assert.equal(findTargetLanguageTexts([english, french, heading], "en").has(heading), false);

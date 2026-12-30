@@ -2,10 +2,9 @@ import type MarkdownIt from "markdown-it";
 import type { RenderRule } from "markdown-it/lib/renderer.mjs";
 import Token from "markdown-it/lib/token.mjs";
 import { captureFrontMatter, type FrontMatterCapture } from "./frontmatter";
-import { markerPattern, preservesFormatting, type TranslationSegment } from "./segments";
+import { markerPattern, preservesFormatting, type MarkerPair, type TranslationSegment } from "./segments";
 import { isUnchangedTranslation, shouldInlineTranslation } from "./translationLayout";
 
-export { preservesFormatting } from "./segments";
 export type Paragraph = TranslationSegment & { formatting: string };
 
 type Block = { paragraph: Paragraph; open: Token; protectedTokens: readonly Token[]; close: number; inside: boolean };
@@ -15,6 +14,9 @@ const extended = new WeakSet<MarkdownIt>();
 const proseOpen: Record<string, true | undefined> = { paragraph_open: true, heading_open: true, th_open: true, td_open: true };
 const containers: Record<string, true | undefined> = { paragraph_open: true, heading_open: true, th_open: true, td_open: true, blockquote_open: true, bullet_list_open: true, ordered_list_open: true, list_item_open: true, table_open: true, thead_open: true, tbody_open: true, tr_open: true };
 const inlineMarkup: Record<string, true | undefined> = { em_open: true, em_close: true, strong_open: true, strong_close: true, s_open: true, s_close: true, link_open: true, link_close: true, hardbreak: true, softbreak: true };
+// A line wrap between these characters is not a word boundary.
+const unspaced = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\u3000-\\u303f\\uff00-\\uffef]";
+const unspacedWrap = new RegExp(`(?<=${unspaced})\\n(?=${unspaced})`, "gu");
 const voidTags: Record<string, true | undefined> = { area: true, base: true, br: true, col: true, embed: true, hr: true, img: true, input: true, link: true, meta: true, param: true, source: true, track: true, wbr: true };
 
 function trackHtml(content: string, tags: string[]): void {
@@ -44,7 +46,12 @@ function withoutUrls(md: MarkdownIt, text: string): string {
   return result + text.slice(start);
 }
 
-function inlineProse(md: MarkdownIt, children: readonly Token[], htmlTags: string[], markers: string[], protectedTokens: Token[]): string {
+type InlineProse = { text: string; markers: string[]; pairs: MarkerPair[]; protectedTokens: Token[] };
+
+function inlineProse(md: MarkdownIt, children: readonly Token[], htmlTags: string[], breaks: boolean): InlineProse | undefined {
+  const markers: string[] = [];
+  const pairs: MarkerPair[] = [];
+  const protectedTokens: Token[] = [];
   let text = "";
   let opaqueDepth = 0;
   let autoLinkDepth = 0;
@@ -66,6 +73,11 @@ function inlineProse(md: MarkdownIt, children: readonly Token[], htmlTags: strin
       text += " ";
       continue;
     }
+    // Without the breaks option a line wrap renders as a space, so its position means nothing in a translation.
+    if (token.type === "softbreak" && !breaks) {
+      text += "\n";
+      continue;
+    }
     if (inlineMarkup[token.type] === true || token.type === "code_inline") {
       if (opaqueDepth === 0 && autoLinkDepth === 0 && htmlTags.length === 0) {
         const marker = token.type === "code_inline" ? `⟦INLINE_CODE_${codeIndex++}⟧` : `⟦FORMAT_${formatIndex++}⟧`;
@@ -83,13 +95,17 @@ function inlineProse(md: MarkdownIt, children: readonly Token[], htmlTags: strin
     }
     if (token.nesting === 1) opaqueDepth++;
   }
-  const nesting: string[] = [];
-  for (const token of protectedTokens) {
-    if (token.nesting === 1) nesting.push(token.tag);
-    if (token.nesting === -1 && nesting.pop() !== token.tag) return "";
+  const nesting: { tag: string; marker: string }[] = [];
+  for (const [index, token] of protectedTokens.entries()) {
+    if (token.nesting === 1) nesting.push({ tag: token.tag, marker: markers[index] });
+    if (token.nesting === -1) {
+      const open = nesting.pop();
+      if (open?.tag !== token.tag) return undefined;
+      pairs.push([open.marker, markers[index]]);
+    }
   }
-  if (nesting.length) return "";
-  return text.replace(/\s+/g, " ").trim();
+  if (nesting.length) return undefined;
+  return { text: text.replace(unspacedWrap, "").replace(/\s+/g, " ").trim(), markers, pairs, protectedTokens };
 }
 
 function worthTranslating(text: string): boolean {
@@ -105,14 +121,14 @@ function cloneToken(token: Token): Token {
 }
 
 function renderTranslation(md: MarkdownIt, translation: string, block: Block, options: MarkdownIt["options"], env: unknown): string | undefined {
-  if (!preservesFormatting(block.paragraph.markers, translation)) return undefined;
+  const { markers, pairs } = block.paragraph;
+  if (!preservesFormatting(markers, translation, pairs)) return undefined;
   const tokens: Token[] = [];
   let start = 0;
-  let index = 0;
   for (const match of translation.matchAll(markerPattern)) {
     const text = new Token("text", "", 0);
     text.content = translation.slice(start, match.index);
-    tokens.push(text, cloneToken(block.protectedTokens[index++]));
+    tokens.push(text, cloneToken(block.protectedTokens[markers.indexOf(match[0])]));
     start = match.index + match[0].length;
   }
   const text = new Token("text", "", 0);
@@ -125,7 +141,7 @@ function renderTranslation(md: MarkdownIt, translation: string, block: Block, op
   }).join("");
 }
 
-function extractBlocks(md: MarkdownIt, tokens: readonly Token[]): Block[] {
+function extractBlocks(md: MarkdownIt, tokens: readonly Token[], breaks: boolean): Block[] {
   const blocks: Block[] = [];
   const containersOpaque: boolean[] = [];
   const htmlTags: string[] = [];
@@ -135,12 +151,11 @@ function extractBlocks(md: MarkdownIt, tokens: readonly Token[]): Block[] {
     if (token.type === "html_block") trackHtml(token.content, htmlTags);
     if (token.nesting === -1 && containersOpaque.pop()) opaqueDepth--;
     if (token.type === "inline") {
-      const markers: string[] = [];
-      const protectedTokens: Token[] = [];
-      const text = inlineProse(md, token.children ?? [], htmlTags, markers, protectedTokens);
+      const prose = inlineProse(md, token.children ?? [], htmlTags, breaks);
       const open = tokens[index - 1];
       const close = tokens[index + 1];
-      if (!token.children?.some(child => child.type === "math_inline") && opaqueDepth === 0 && open && close && proseOpen[open.type] === true && close.nesting === -1 && close.tag === open.tag && worthTranslating(text) && preservesFormatting(markers, text)) {
+      if (prose && !token.children?.some(child => child.type === "math_inline") && opaqueDepth === 0 && open && close && proseOpen[open.type] === true && close.nesting === -1 && close.tag === open.tag && worthTranslating(prose.text) && preservesFormatting(prose.markers, prose.text)) {
+        const { text, markers, pairs, protectedTokens } = prose;
         const location = open.map?.join(":") ?? "unmapped";
         const formatting = JSON.stringify([
           open.tag,
@@ -148,7 +163,7 @@ function extractBlocks(md: MarkdownIt, tokens: readonly Token[]): Block[] {
           open.hidden,
           protectedTokens.map(token => ({ ...token, attrs: token.attrs?.filter(([name]) => name !== "data-href") ?? [] })),
         ]);
-        blocks.push({ paragraph: { id: `${location}:${index}`, text, markers, formatting }, open, protectedTokens, close: index + 1, inside: open.tag === "th" || open.tag === "td" });
+        blocks.push({ paragraph: { id: `${location}:${index}`, text, markers, pairs, formatting }, open, protectedTokens, close: index + 1, inside: open.tag === "th" || open.tag === "td" });
       }
     }
     if (token.nesting === 1) {
@@ -212,7 +227,7 @@ export function extendMarkdownIt(
             frontMatterParagraphs.push(...captured.paragraphs.filter(paragraph => worthTranslating(paragraph.text) && preservesFormatting([], paragraph.text)).map(paragraph => ({ ...paragraph, markers: [], formatting: html })));
           }
         }
-        const blocks = extractBlocks(md, tokens);
+        const blocks = extractBlocks(md, tokens, options.breaks === true);
         const translations = lookup(uri, [...frontMatterParagraphs, ...blocks.map(block => block.paragraph)]);
         const insertions = new Map<number, { html: string; inside: boolean }>();
         for (const block of blocks) {

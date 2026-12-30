@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
-import { type TranslationSegment, type TranslationSettings } from "../src/translation";
-import { translateSegments } from "../src/translationBatches";
+import type { TranslationSegment } from "../src/segments";
+import type { TranslationSettings } from "../src/translation";
+import { MAX_BATCH_BYTES, translateSegments } from "../src/translationBatches";
 
 type WireSegment = Pick<TranslationSegment, "id" | "text">;
 type BatchRequest = {
@@ -100,9 +101,9 @@ test("a short document sends every segment in one request and publishes translat
 
 for (const extraByte of [false, true]) {
   test(`packing counts UTF-8, JSON escapes, IDs and envelope ${extraByte ? "above" : "at"} the byte boundary`, { timeout: 5_000 }, async t => {
-    const segments = [segment('first-"\\\n中文', '汉字😀"\\\n\t'.repeat(1_000)), segment("second", "Tail")];
+    const segments = [segment('first-"\\\n中文', '汉字😀"\\\n\t'.repeat(300)), segment("second", "Tail")];
     const payload = () => JSON.stringify({ segments: segments.map(({ id, text }) => ({ id, text })) });
-    const padding = 24_000 - Buffer.byteLength(payload(), "utf8");
+    const padding = MAX_BATCH_BYTES - Buffer.byteLength(payload(), "utf8");
     assert(padding > 0);
     segments[1].text += "x".repeat(padding + Number(extraByte));
     const provider = await serve(t, reply);
@@ -111,7 +112,7 @@ for (const extraByte of [false, true]) {
       for (const [id, text] of batch) translations.set(id, text);
     });
     assert.equal(provider.requests.length, extraByte ? 2 : 1);
-    for (const request of provider.requests) assert(Buffer.byteLength(request.payload, "utf8") <= 24_000);
+    for (const request of provider.requests) assert(Buffer.byteLength(request.payload, "utf8") <= MAX_BATCH_BYTES);
     assert.deepEqual(new Map(provider.requests.flatMap(request => request.segments).map(({ id, text }) => [id, text])), new Map(segments.map(({ id, text }) => [id, text])));
     assert.deepEqual([...translations.keys()].sort(), segments.map(({ id }) => id).sort());
   });
@@ -128,7 +129,7 @@ test("an oversized paragraph stays intact in its own request between neighboring
   for (const request of provider.requests) assert.equal(request.segments.length, 1);
   assert.deepEqual(new Map(provider.requests.flatMap(request => request.segments).map(({ id, text }) => [id, text])), new Map(segments.map(({ id, text }) => [id, text])));
   const oversized = provider.requests.find(request => request.segments[0].id === "oversized");
-  assert(oversized && Buffer.byteLength(oversized.payload, "utf8") > 24_000);
+  assert(oversized && Buffer.byteLength(oversized.payload, "utf8") > MAX_BATCH_BYTES);
   assert.equal(published.size, 3);
 });
 
@@ -216,6 +217,53 @@ test("the first provider error survives sibling cancellation without aborting th
   assert.deepEqual(published, []);
 });
 
+function replyWith(batch: BatchRequest, content: string): void {
+  batch.response.writeHead(200, { "Content-Type": "application/json" });
+  batch.response.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] }));
+}
+
+test("continues after an invalid batch and reports it at the end", { timeout: 5_000 }, async t => {
+  const provider = await serve(t, request => request.segments[0].id === "paragraph-0" ? replyWith(request, "not JSON") : reply(request));
+  const published = new Set<string>();
+  await assert.rejects(translateSegments(longDocument(), { ...settings, endpoint: provider.endpoint }, "", new AbortController().signal, batch => {
+    for (const id of batch.keys()) published.add(id);
+  }), /incompatible response format/);
+  assert.equal(provider.requests.length, 7);
+  assert.deepEqual([...published].sort(), longDocument().slice(1).map(({ id }) => id));
+});
+
+test("stops after repeated invalid batches instead of spending more requests", { timeout: 5_000 }, async t => {
+  const provider = await serve(t);
+  const pending = translateSegments(longDocument(), { ...settings, endpoint: provider.endpoint }, "", new AbortController().signal, () => assert.fail("published"));
+  const rejected = assert.rejects(pending, /incompatible response format/);
+  await provider.waitForRequests(3);
+  replyWith(provider.requests[0], "not JSON");
+  await provider.waitForRequests(4);
+  replyWith(provider.requests[1], "not JSON");
+  await provider.waitForRequests(5);
+  replyWith(provider.requests[2], "not JSON");
+  await rejected;
+  await Promise.all(provider.requests.map(request => request.closed));
+  assert.equal(provider.requests.length, 5);
+  assert.equal(provider.active, 0);
+});
+
+test("AI translations may move markers to fit the target language", { timeout: 5_000 }, async t => {
+  const text = "在⟦FORMAT_0⟧提交⟦FORMAT_1⟧之前运行 ⟦INLINE_CODE_0⟧。";
+  const provider = await serve(t, request => replyWith(request, JSON.stringify({ segments: [{ id: "one", text }] })));
+  const published = new Map<string, string>();
+  await translateSegments([{
+    id: "one",
+    text: "Run ⟦INLINE_CODE_0⟧ before you ⟦FORMAT_0⟧commit⟦FORMAT_1⟧.",
+    markers: ["⟦INLINE_CODE_0⟧", "⟦FORMAT_0⟧", "⟦FORMAT_1⟧"],
+    pairs: [["⟦FORMAT_0⟧", "⟦FORMAT_1⟧"]],
+  }], { ...settings, endpoint: provider.endpoint }, "", new AbortController().signal, batch => {
+    for (const [id, value] of batch) published.set(id, value);
+  });
+  assert.deepEqual(provider.requests[0].segments.map(value => Object.keys(value)), [["id", "text"]]);
+  assert.equal(published.get("one"), text);
+});
+
 test("a publication error is preserved while sibling requests drain", { timeout: 5_000 }, async t => {
   const provider = await serve(t);
   const controller = new AbortController();
@@ -275,7 +323,7 @@ test("a later batch failure retains earlier publications and cancels the remaini
   assert.deepEqual([...published], [[completedId, `译文 ${completedId}`]]);
 });
 
-test("末批输入无效时不会提前发送其他批次", async t => {
+test("invalid input in the last batch prevents every request", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 500 }));
   const configuration = { ...settings, endpoint: "https://example.org/v1/chat/completions" };
   for (const text of ["  ", "broken ⟦FORMAT_0⟧", "broken \uD800"]) {

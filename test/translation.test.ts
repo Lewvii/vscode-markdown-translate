@@ -2,7 +2,17 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, type RequestListener } from "node:http";
 import test, { type TestContext } from "node:test";
-import { normalizeEndpoint, translateBatch, TranslationAuthenticationError, type TranslationSegment, type TranslationSettings } from "../src/translation";
+import type { TranslationSegment } from "../src/segments";
+import { normalizeEndpoint, TranslationAuthenticationError, type TranslationSettings } from "../src/translation";
+import { translateSegments } from "../src/translationBatches";
+
+async function translateBatch(segments: readonly TranslationSegment[], configuration: TranslationSettings, apiKey: string, signal: AbortSignal) {
+  const published = new Map<string, string>();
+  await translateSegments(segments, configuration, apiKey, signal, translations => {
+    for (const [id, text] of translations) published.set(id, text);
+  });
+  return published;
+}
 
 async function serve(t: TestContext, handler: RequestListener): Promise<string> {
   const server = createServer((request, response) => {
@@ -140,7 +150,7 @@ const invalidBatches: { name: string; content: string }[] = [
 ];
 
 for (const entry of invalidBatches) {
-  test(`rejects the entire batch for ${entry.name}`, async t => {
+  test(`reports a batch with ${entry.name}`, async t => {
     const endpoint = await serve(t, (_request, response) => response.end(completion(entry.content)));
     await assert.rejects(translateBatch(pair, { ...settings, endpoint }, "private-key", new AbortController().signal), error => {
       assert(error instanceof Error);
@@ -165,7 +175,7 @@ for (const entry of [
   { name: "added", text: "⟦FORMAT_0⟧ ⟦FORMAT_1⟧ ⟦INLINE_CODE_0⟧ ⟦INLINE_CODE_1⟧" },
   { name: "broken", text: "⟦FORMAT_0⟧ ⟦FORMAT_1⟧ ⟦INLINE_CODE_0" },
 ]) {
-  test(`rejects the entire batch when a later segment has ${entry.name} markers`, async t => {
+  test(`reports a batch when a later segment has ${entry.name} markers`, async t => {
     const endpoint = await serve(t, (_request, response) => response.end(batch([
       { id: "first", text: "有效译文" },
       { id: "second", text: entry.text },
@@ -173,6 +183,26 @@ for (const entry of [
     await assert.rejects(translateBatch(marked, { ...settings, endpoint }, "", new AbortController().signal), /formatting markers/i);
   });
 }
+
+for (const entry of [
+  { name: "damaged markers", segments: [{ id: "first", text: "有效译文" }, { id: "second", text: "没有标记" }], kept: ["first"], error: /formatting markers/ },
+  { name: "blank text", segments: [{ id: "first", text: "有效译文" }, { id: "second", text: " " }], kept: ["first"], error: /empty translation/ },
+  { name: "a missing segment", segments: [{ id: "first", text: "有效译文" }], kept: ["first"], error: /incompatible response format/ },
+  { name: "an unknown ID", segments: [{ id: "first", text: "有效译文" }, { id: "other", text: "错位" }], kept: [], error: /incompatible response format/ },
+]) {
+  test(`keeps only trustworthy translations from a batch with ${entry.name}`, async t => {
+    const endpoint = await serve(t, (_request, response) => response.end(batch(entry.segments)));
+    const kept: string[] = [];
+    await assert.rejects(translateSegments(marked, { ...settings, endpoint }, "", new AbortController().signal, translations => kept.push(...translations.keys())), entry.error);
+    assert.deepEqual(kept, entry.kept);
+  });
+}
+
+test("accepts valid JSON inside a code fence", async t => {
+  const content = JSON.stringify({ segments: [{ id: "first", text: translated }] });
+  const endpoint = await serve(t, (_request, response) => response.end(completion(`\`\`\`json\n${content}\n\`\`\``)));
+  assert.deepEqual(await translateBatch(source, { ...settings, endpoint }, "", new AbortController().signal), new Map([["first", translated]]));
+});
 
 test("rejects invented markers in otherwise unformatted prose", async t => {
   const endpoint = await serve(t, (_request, response) => response.end(batch([{ id: "first", text: "⟦FORMAT_0⟧译文⟦FORMAT_1⟧" }])));
@@ -219,7 +249,7 @@ test("rejects redirects without contacting their destination", async t => {
     response.writeHead(307, { Location: destination });
     response.end();
   });
-  await assert.rejects(translateBatch(source, { ...settings, endpoint }, "private-key", new AbortController().signal));
+  await assert.rejects(translateBatch(source, { ...settings, endpoint }, "private-key", new AbortController().signal), /redirected the request/);
   assert.equal(destinationRequests, 0);
 });
 
@@ -302,14 +332,14 @@ test("endpoint normalization accepts HTTPS and loopback HTTP only", () => {
   }
 });
 
-test("未填写密钥时先提示配置，不向默认 OpenAI 服务发送正文", async t => {
+test("asks for a missing key before sending any text to the default OpenAI service", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 401 }));
   const endpoint = "https://api.openai.com/v1/chat/completions";
   await assert.rejects(translateBatch(source, { ...settings, endpoint }, "", new AbortController().signal), TranslationAuthenticationError);
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("读取响应体也受超时约束，超时不取消调用方", async t => {
+test("the timeout covers the response body and does not cancel the caller", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const caller = new AbortController();
   let reading!: () => void;

@@ -3,7 +3,8 @@ import test from "node:test";
 import MarkdownIt from "markdown-it";
 import Token from "markdown-it/lib/token.mjs";
 import { parseFragment, serialize, serializeOuter, type DefaultTreeAdapterMap } from "parse5";
-import { extendMarkdownIt, preservesFormatting, type Paragraph } from "../src/paragraphs";
+import { extendMarkdownIt, type Paragraph } from "../src/paragraphs";
+import { preservesFormatting } from "../src/segments";
 
 function sourceUri(value = "file:///notes.md"): { toString(): string } {
   return { toString: () => value };
@@ -218,16 +219,44 @@ test("preserves inline code as escaped code in Chinese without sending it to the
   assert.doesNotMatch(captured[0].text, /secretCode|otherCode|https|example|pic\.svg/);
 });
 
-test("rejects missing, duplicated or reordered code markers rather than losing code", () => {
+test("rejects missing or duplicated code markers rather than losing code", () => {
   const markers = ["⟦INLINE_CODE_0⟧", "⟦INLINE_CODE_1⟧"];
   assert.equal(preservesFormatting(markers, "先 ⟦INLINE_CODE_0⟧，后 ⟦INLINE_CODE_1⟧"), true);
-  for (const translation of ["没有标记", "⟦INLINE_CODE_0⟧", "⟦INLINE_CODE_0⟧ ⟦INLINE_CODE_0⟧", "⟦INLINE_CODE_1⟧ ⟦INLINE_CODE_0⟧", "⟦INLINE_CODE_0⟧ ⟦INLINE_CODE_1⟧ ⟦INLINE_CODE_2⟧", "⟦INLINE_CODE_00⟧ ⟦INLINE_CODE_1⟧"]) {
+  for (const translation of ["没有标记", "⟦INLINE_CODE_0⟧", "⟦INLINE_CODE_0⟧ ⟦INLINE_CODE_0⟧", "⟦INLINE_CODE_0⟧ ⟦INLINE_CODE_1⟧ ⟦INLINE_CODE_2⟧", "⟦INLINE_CODE_00⟧ ⟦INLINE_CODE_1⟧"]) {
     assert.equal(preservesFormatting(markers, translation), false);
     const md = new MarkdownIt();
     extendMarkdownIt(md, (_uri, paragraphs) => new Map(paragraphs.map(paragraph => [paragraph.id, translation])));
     const source = "Call `first()` then `second()`.";
     assert.equal(md.render(source, { currentDocument: sourceUri() }), new MarkdownIt().render(source));
   }
+});
+
+test("code, emphasis and links move with their markers and keep their content", () => {
+  const md = new MarkdownIt();
+  const source = "Run `build()` before you **commit**, then open [settings](./settings.md).";
+  extendMarkdownIt(md, (_uri, paragraphs) => {
+    assert.equal(paragraphs[0].text, "Run ⟦INLINE_CODE_0⟧ before you ⟦FORMAT_0⟧commit⟦FORMAT_1⟧, then open ⟦FORMAT_2⟧settings⟦FORMAT_3⟧.");
+    assert.deepEqual(paragraphs[0].pairs, [["⟦FORMAT_0⟧", "⟦FORMAT_1⟧"], ["⟦FORMAT_2⟧", "⟦FORMAT_3⟧"]]);
+    return new Map([[paragraphs[0].id, "打开⟦FORMAT_2⟧设置⟦FORMAT_3⟧前，先在⟦FORMAT_0⟧提交⟦FORMAT_1⟧之前运行 ⟦INLINE_CODE_0⟧。"]]);
+  });
+  const html = md.render(source, { currentDocument: sourceUri() });
+  assert.match(html, /打开<a href="\.\/settings\.md">设置<\/a>前，先在<strong>提交<\/strong>之前运行 <code>build\(\)<\/code>。/);
+});
+
+test("markers may move but not cross, change nesting, or enter or leave a link", () => {
+  const markers = ["⟦FORMAT_0⟧", "⟦INLINE_CODE_0⟧", "⟦FORMAT_1⟧", "⟦FORMAT_2⟧", "⟦FORMAT_3⟧"];
+  const pairs = [["⟦FORMAT_0⟧", "⟦FORMAT_1⟧"], ["⟦FORMAT_2⟧", "⟦FORMAT_3⟧"]] as const;
+  const swapped = "⟦FORMAT_2⟧乙⟦FORMAT_3⟧ ⟦FORMAT_0⟧甲 ⟦INLINE_CODE_0⟧⟦FORMAT_1⟧";
+  assert.equal(preservesFormatting(markers, swapped, pairs), true);
+  assert.equal(preservesFormatting(markers, swapped), false);
+  for (const text of [
+    "⟦FORMAT_0⟧甲⟦FORMAT_1⟧ ⟦INLINE_CODE_0⟧ ⟦FORMAT_2⟧乙⟦FORMAT_3⟧",
+    "⟦FORMAT_0⟧甲 ⟦INLINE_CODE_0⟧ ⟦FORMAT_2⟧乙⟦FORMAT_1⟧⟦FORMAT_3⟧",
+    "⟦FORMAT_0⟧甲 ⟦INLINE_CODE_0⟧ ⟦FORMAT_2⟧乙⟦FORMAT_3⟧⟦FORMAT_1⟧",
+    "⟦FORMAT_1⟧甲 ⟦INLINE_CODE_0⟧⟦FORMAT_0⟧ ⟦FORMAT_2⟧乙⟦FORMAT_3⟧",
+    "⟦FORMAT_0⟧甲 ⟦INLINE_CODE_0⟧⟦FORMAT_1⟧ ⟦FORMAT_2⟧乙⟦FORMAT_2⟧",
+    "⟦FORMAT_0⟧甲 ⟦INLINE_CODE_0⟧⟦FORMAT_1⟧ ⟦FORMAT_2⟧乙",
+  ]) assert.equal(preservesFormatting(markers, text, pairs), false, text);
 });
 
 test("preserves line breaks on both sides of safely escaped inline code", () => {
@@ -385,7 +414,6 @@ test("keeps long source or translation below headings, paragraphs, list items an
 test("keeps short prose with code, native breaks or translated newlines below the original", () => {
   for (const [source, translation] of [
     ["Use `x`.", "使用 ⟦INLINE_CODE_0⟧。"],
-    ["First\nSecond", "第一⟦FORMAT_0⟧第二"],
     ["First  \nSecond", "第一⟦FORMAT_0⟧第二"],
     ["Note", "第一\n第二"],
   ]) {
@@ -773,18 +801,35 @@ test("does not publish unmatched markup hidden across an opaque HTML boundary", 
   assert.deepEqual(captured, []);
 });
 
-test("preserves native hard and soft line breaks in translated prose", () => {
+test("treats a line wrap as a space, or as nothing between Chinese or Japanese characters", () => {
+  for (const [source, text] of [
+    ["Restart the service after editing\nthe **file**.", "Restart the service after editing the ⟦FORMAT_0⟧file⟦FORMAT_1⟧."],
+    ["编辑文件，\n然后重启\nnginx 服务。", "编辑文件，然后重启 nginx 服务。"],
+    ["ファイルを\n編集します。", "ファイルを編集します。"],
+  ]) {
+    const md = new MarkdownIt();
+    let captured = "";
+    extendMarkdownIt(md, (_uri, paragraphs) => {
+      captured = paragraphs[0].text;
+      return undefined;
+    });
+    md.render(source, { currentDocument: sourceUri() });
+    assert.equal(captured, text);
+  }
+});
+
+test("preserves native hard breaks, and soft breaks when the breaks option renders them", () => {
   for (const breaks of [false, true]) {
     const md = new MarkdownIt({ breaks });
     const source = "First line  \nSecond line\nThird line";
     const native = md.render(source);
     extendMarkdownIt(md, (_uri, paragraphs) => new Map(paragraphs.map(paragraph => [paragraph.id, paragraph.text.replace("First line", "第一行").replace("Second line", "第二行").replace("Third line", "第三行")])));
     const html = md.render(source, { currentDocument: sourceUri() });
-    assert.equal(html, native + `<p class="translation-review-translation">第一行<br>\n第二行${breaks ? "<br>\n" : "\n"}第三行</p>\n`);
+    assert.equal(html, native + `<p class="translation-review-translation">第一行<br>\n第二行${breaks ? "<br>\n" : " "}第三行</p>\n`);
   }
 });
 
-test("停用时直接使用原生预览，重新启用后恢复段落提取", () => {
+test("uses the native preview while disabled and extracts paragraphs again once enabled", () => {
   const md = new MarkdownIt();
   const env = { currentDocument: sourceUri() };
   const source = "# Title\n\nRead the guide.";

@@ -78,7 +78,7 @@ async function restorePreview(preview: NativePreview, signal: AbortSignal): Prom
       finish(false);
       return;
     }
-    // 此命令不会返回内部的 openEditor Promise，需监听标签页事件确认焦点已恢复。
+    // This command does not return its internal openEditor promise, so watch tab events to confirm the focus.
     void vscode.commands.executeCommand("workbench.action.openEditorAtIndex", index).then(undefined, () => finish(false));
   });
 }

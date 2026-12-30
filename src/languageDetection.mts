@@ -56,7 +56,7 @@ export function findTargetLanguageTexts(texts: readonly string[], targetLanguage
   const paragraphs = new Map<string, ReturnType<typeof analyze>>();
   let targetWeight = 0;
   let total = 0;
-  // 同一文本只检测一次，但每次出现都计入文档的语言权重。
+  // Analyze each distinct text once, but count every occurrence toward the document language.
   for (const text of texts) {
     let paragraph = paragraphs.get(text);
     if (!paragraph) {

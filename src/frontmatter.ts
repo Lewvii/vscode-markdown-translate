@@ -1,7 +1,7 @@
 import { parseFragment, type DefaultTreeAdapterTypes } from "parse5";
 import { isUnchangedTranslation, shouldInlineTranslation } from "./translationLayout";
 
-export type FrontMatterParagraph = { id: string; text: string };
+type FrontMatterParagraph = { id: string; text: string };
 export type FrontMatterCapture = { paragraphs: readonly FrontMatterParagraph[]; render(translations: ReadonlyMap<string, string>): string };
 
 type Element = DefaultTreeAdapterTypes.Element;

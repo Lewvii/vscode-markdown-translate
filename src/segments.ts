@@ -1,13 +1,37 @@
-export type TranslationSegment = { id: string; text: string; markers: readonly string[] };
+export type MarkerPair = readonly [open: string, close: string];
+
+// pairs lists the markers that open and close emphasis or links. Without it the structure is unknown, and a translation
+// must keep the original marker order.
+export type TranslationSegment = { id: string; text: string; markers: readonly string[]; pairs?: readonly MarkerPair[] };
 
 export const markerPattern = /⟦(?:INLINE_CODE|FORMAT)_\d+⟧/g;
 
 const singleMarker = new RegExp(`^${markerPattern.source}$`);
 
-export function preservesFormatting(markers: readonly string[], text: string): boolean {
+// Maps each marker to the innermost pair around it. Returns undefined if pairs cross or stay open.
+function markerParents(markers: readonly string[], pairs: readonly MarkerPair[]): Map<string, string | undefined> | undefined {
+  const opens = new Set(pairs.map(([open]) => open));
+  const openByClose = new Map(pairs.map(([open, close]) => [close, open]));
+  const parents = new Map<string, string | undefined>();
+  const stack: string[] = [];
+  for (const marker of markers) {
+    if (openByClose.has(marker) && stack.pop() !== openByClose.get(marker)) return undefined;
+    parents.set(marker, stack.at(-1));
+    if (opens.has(marker)) stack.push(marker);
+  }
+  return stack.length ? undefined : parents;
+}
+
+// Word order differs between languages. Markers of a known structure may move, but each must appear exactly once and
+// stay inside the same pair.
+export function preservesFormatting(markers: readonly string[], text: string, pairs?: readonly MarkerPair[]): boolean {
   if (!markers.length) return !/[⟦⟧]/.test(text);
   const actual = text.match(/⟦[^⟦⟧]*⟧|[⟦⟧]/g) ?? [];
-  return actual.length === markers.length && actual.every((marker, index) => marker === markers[index]);
+  if (actual.length !== markers.length) return false;
+  if (!pairs) return actual.every((marker, index) => marker === markers[index]);
+  const expected = markerParents(markers, pairs);
+  const found = markerParents(actual, pairs);
+  return !!expected && !!found && markers.every(marker => found.has(marker) && found.get(marker) === expected.get(marker));
 }
 
 export function validateSegments(segments: readonly TranslationSegment[]): void {

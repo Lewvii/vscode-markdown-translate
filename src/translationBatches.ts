@@ -1,7 +1,10 @@
+import type { TranslationSegment } from "./segments";
+import { prepareTranslation, type TranslationSettings } from "./translation";
 import { runTranslationQueue } from "./translationQueue";
-import { prepareTranslation, type TranslationSegment, type TranslationSettings } from "./translation";
 
-const MAX_BATCH_BYTES = 24_000;
+// Responses are not streamed, so a batch appears only once it is complete. Large batches delay the first translations
+// and are more likely to time out.
+export const MAX_BATCH_BYTES = 8_000;
 const ENVELOPE_BYTES = Buffer.byteLength('{"segments":[]}', "utf8");
 
 export async function translateSegments(

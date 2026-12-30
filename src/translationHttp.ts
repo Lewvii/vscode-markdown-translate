@@ -1,4 +1,4 @@
-// 只向调用方返回本地错误信息，避免在通知中包含请求地址、正文或服务端响应。
+// Callers only ever see local error messages, so notifications cannot expose the URL, the text or the response.
 export async function requestJson(
   url: URL,
   options: Pick<RequestInit, "method" | "headers" | "body">,
@@ -13,13 +13,14 @@ export async function requestJson(
   try {
     let response: Response;
     try {
-      response = await fetch(url, { ...options, redirect: "error", signal: controller.signal });
+      response = await fetch(url, { ...options, redirect: "manual", signal: controller.signal });
     } catch {
-      throw new Error("Cannot connect to the translation service. Check the network, endpoint URL, and service status. Redirects are not allowed.");
+      throw new Error("Cannot connect to the translation service. Check the network, proxy, and endpoint URL.");
     }
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
-      throw httpError(response.status);
+      // Redirects are never followed. A filtered redirect response reports status 0.
+      throw httpError(response.type === "opaqueredirect" ? 302 : response.status);
     }
     let result: unknown;
     try {

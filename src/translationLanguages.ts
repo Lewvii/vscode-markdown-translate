@@ -1,4 +1,4 @@
-export type TranslationLanguage = {
+type TranslationLanguage = {
   readonly code: string;
   readonly label: string;
   readonly aliases: readonly string[];

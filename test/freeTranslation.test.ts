@@ -3,7 +3,7 @@ import { EventEmitter, once } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { translateFreeSegments } from "../src/freeTranslation";
-import type { TranslationSegment } from "../src/translation";
+import type { TranslationSegment } from "../src/segments";
 import { resolveTargetLanguage } from "../src/translationLanguages";
 
 const source: readonly TranslationSegment[] = [{ id: "first", text: "Read the documentation.", markers: [] }];
@@ -15,7 +15,7 @@ function mockFetch(t: TestContext, handler: (url: URL, init: RequestInit) => Pro
     assert.equal(url.pathname, "/translate_a/single");
     assert(init);
     assert.equal(init.method, "GET");
-    assert.equal(init.redirect, "error");
+    assert.equal(init.redirect, "manual");
     assert.equal(new Headers(init.headers).get("authorization"), null);
     assert.equal(init.body, undefined);
     assert(init.signal);
@@ -62,6 +62,97 @@ test("keeps code and formatting markers local and preserves surrounding whitespa
   });
   assert.deepEqual(requests, ["Read", "the guide", "and", ".", "Next", "line"]);
   assert.equal(translated, " \t阅读 ⟦FORMAT_0⟧指南⟦FORMAT_1⟧ 和 ⟦INLINE_CODE_0⟧。\r\n  下一\t行  ");
+});
+
+const formatted: TranslationSegment = {
+  id: "formatted",
+  text: "Run ⟦INLINE_CODE_0⟧ before you ⟦FORMAT_0⟧commit⟦FORMAT_1⟧.",
+  markers: ["⟦INLINE_CODE_0⟧", "⟦FORMAT_0⟧", "⟦FORMAT_1⟧"],
+  pairs: [["⟦FORMAT_0⟧", "⟦FORMAT_1⟧"]],
+};
+
+async function translateOne(t: TestContext, segment: TranslationSegment, reply: (text: string) => string) {
+  const requests: string[] = [];
+  let translated: string | undefined;
+  mockFetch(t, async url => {
+    const text = url.searchParams.get("q");
+    assert(text);
+    requests.push(text);
+    return Response.json([[[reply(text)]]]);
+  });
+  await translateFreeSegments([segment], "zh-CN", new AbortController().signal, batch => { translated = batch.get(segment.id); });
+  return { requests, translated };
+}
+
+for (const response of ["在<b0>提交</b0>之前运行<c0/>。", "在<B0>提交</ b0>之前运行<c0 />。"]) {
+  test(`sends a formatted paragraph once and restores markers in translated order from ${response}`, async t => {
+    const { requests, translated } = await translateOne(t, formatted, () => response);
+    assert.deepEqual(requests, ["Run <c0/> before you <b0>commit</b0>."]);
+    assert.equal(translated, "在⟦FORMAT_0⟧提交⟦FORMAT_1⟧之前运行⟦INLINE_CODE_0⟧。");
+  });
+}
+
+for (const [name, response] of [
+  ["loses a marker", "在<b0>提交</b0>之前运行。"],
+  ["repeats a marker", "在<b0>提交</b0>之前运行<c0/><c0/>。"],
+  ["moves the words out of a tag", "在提交<b0> </b0>之前运行<c0/>。"],
+  ["moves code into emphasis", "在<b0>提交<c0/></b0>之前运行。"],
+  ["adds a tag", "在<b0>提交</b0>之前运行<c0/><i>。"],
+] as const) {
+  test(`translates piece by piece when the whole translation ${name}`, async t => {
+    const { requests, translated } = await translateOne(t, formatted, text => text.includes("<") ? response : `[${text}]`);
+    assert.deepEqual(requests, ["Run <c0/> before you <b0>commit</b0>.", "Run", "before you", "commit", "."]);
+    assert.equal(translated, "[Run] ⟦INLINE_CODE_0⟧ [before you] ⟦FORMAT_0⟧[commit]⟦FORMAT_1⟧[.]");
+  });
+}
+
+for (const [name, body] of [
+  ["has a blank sentence", [[["在<b0>提交</b0>之前"], [" "], ["运行<c0/>。"]]]],
+  ["has a stray bracket", [[["⟦在<b0>提交</b0>之前运行<c0/>。"]]]],
+  ["is incomplete", [[]]],
+] as const) {
+  test(`translates piece by piece when the reply ${name}`, async t => {
+    let translated: string | undefined;
+    mockFetch(t, async url => {
+      const text = url.searchParams.get("q");
+      assert(text);
+      return Response.json(text.includes("<") ? body : [[[`[${text}]`]]]);
+    });
+    await translateFreeSegments([formatted], "zh-CN", new AbortController().signal, batch => { translated = batch.get("formatted"); });
+    assert.equal(translated, "[Run] ⟦INLINE_CODE_0⟧ [before you] ⟦FORMAT_0⟧[commit]⟦FORMAT_1⟧[.]");
+  });
+}
+
+test("stops at once when a whole paragraph is rate limited instead of sending its pieces", async t => {
+  let requests = 0;
+  mockFetch(t, async () => {
+    requests++;
+    return new Response(null, { status: 429 });
+  });
+  await assert.rejects(translateFreeSegments([formatted], "zh-CN", new AbortController().signal, () => assert.fail("published")), /rate limit/i);
+  assert.equal(requests, 1);
+});
+
+test("skips the whole-paragraph request for a single run, angle brackets or oversized text", async t => {
+  const wrap = (text: string): TranslationSegment => ({ ...formatted, text });
+  for (const text of [
+    "⟦INLINE_CODE_0⟧ ⟦FORMAT_0⟧commit⟦FORMAT_1⟧",
+    "If a < b run ⟦INLINE_CODE_0⟧ then ⟦FORMAT_0⟧commit⟦FORMAT_1⟧",
+    `${"word ".repeat(400)}⟦INLINE_CODE_0⟧ then ⟦FORMAT_0⟧commit⟦FORMAT_1⟧`,
+  ]) {
+    const { requests, translated } = await translateOne(t, wrap(text), value => value);
+    assert(requests.every(request => !/<[bc/]/.test(request) && Buffer.byteLength(request, "utf8") <= 1_500));
+    assert.equal(translated, text);
+    t.mock.restoreAll();
+  }
+});
+
+test("continues after an invalid paragraph and reports it at the end", async t => {
+  const published: string[] = [];
+  mockFetch(t, async url => Response.json([[[url.searchParams.get("q") === "bad" ? " " : "好"]]]));
+  const segments = ["bad", "a", "b", "c", "d"].map(id => ({ id, text: id, markers: [] }));
+  await assert.rejects(translateFreeSegments(segments, "zh-CN", new AbortController().signal, batch => published.push(...batch.keys())), /empty translation/);
+  assert.deepEqual(published.sort(), ["a", "b", "c", "d"]);
 });
 
 test("preserves marker-only segments without contacting Google", async t => {
@@ -161,6 +252,7 @@ for (const status of [302, 401, 403, 429, 500]) {
     await assert.rejects(translateFreeSegments(source, "en", new AbortController().signal, () => assert.fail("published")), error => {
       assert(error instanceof Error);
       assert(!/private|key-123|Read the documentation|https?:/.test(error.message));
+      if (status === 302) assert.match(error.message, /blocking this network or proxy/);
       return true;
     });
     assert.equal(requests, 1);

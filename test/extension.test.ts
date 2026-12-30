@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { createRequire } from "node:module";
 import { compileFunction } from "node:vm";
 import MarkdownIt from "markdown-it";
 
@@ -54,10 +55,11 @@ class CancellationTokenSource {
 type Document = { uri: Uri; version: number; text: string };
 type Extension = { activate(context: { subscriptions: Disposable[] }): { extendMarkdownIt(md: MarkdownIt): MarkdownIt } };
 
-// 从 package.json 的 main 加载生产构建，只替换宿主 API 和网络。
+// Load the production build named by main in package.json. Only the host API and the network are replaced.
 const entry = require.resolve(process.cwd());
 const manifest = process.env.npm_package_json ?? require("node:module").findPackageJSON(".", entry);
 const defaults = JSON.parse(readFileSync(manifest, "utf8")).contributes.configuration.properties;
+const requireFromEntry = createRequire(entry);
 const load = compileFunction(readFileSync(entry, "utf8"), ["require", "module", "exports"]);
 
 type QuickPickItem = { label: string; description?: string; detail?: string; kind?: number; picked?: boolean; code?: string; source?: string };
@@ -152,7 +154,7 @@ function preview(t: TestContext, automatic = true) {
         } else if (name !== "setContext") {
           const handler = commands.get(name);
           if (handler) return handler();
-          assert.fail(`意外命令 ${name}`);
+          assert.fail(`Unexpected command ${name}`);
         }
         return undefined;
       },
@@ -197,7 +199,7 @@ function preview(t: TestContext, automatic = true) {
     },
   };
   const mod = { exports: {} as Extension };
-  load((name: string) => name === "vscode" ? host : require(name), mod, mod.exports);
+  load((name: string) => name === "vscode" ? host : requireFromEntry(name), mod, mod.exports);
   const md = mod.exports.activate({ subscriptions }).extendMarkdownIt(new MarkdownIt());
   t.after(() => { for (const item of subscriptions) item.dispose(); });
 
@@ -258,7 +260,7 @@ function preview(t: TestContext, automatic = true) {
   };
 }
 
-test("未设置翻译源时直接使用 Google，显式选择 AI 后不回退到 Google", async t => {
+test("uses Google by default and never falls back to it once AI is selected", async t => {
   const app = preview(t);
   const document = app.open("Hello world");
   await app.settle();
@@ -270,7 +272,7 @@ test("未设置翻译源时直接使用 Google，显式选择 AI 后不回退到
   assert.deepEqual(app.sent, ["Hello world"]);
 });
 
-test("切到 AI 时使用新版默认模型，并保留用户指定的模型", async t => {
+test("uses the default AI model and keeps a model chosen by the user", async t => {
   const app = preview(t);
   const models: string[] = [];
   t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
@@ -292,7 +294,7 @@ test("切到 AI 时使用新版默认模型，并保留用户指定的模型", a
   assert.deepEqual(app.errors, []);
 });
 
-test("启用和停用命令可重复执行，停用后清空所有译文", async t => {
+test("enable and disable commands are idempotent, and disabling clears every translation", async t => {
   const app = preview(t, false);
   const doc = app.open("Install");
   await app.command("disableAutomatic");
@@ -308,7 +310,7 @@ test("启用和停用命令可重复执行，停用后清空所有译文", async
   assert.deepEqual(app.sent, ["Install"]);
 });
 
-test("同一文档编辑后复用位置变化的未改段落，替换正文或链接目标时重译", async t => {
+test("reuses unchanged paragraphs that moved, and retranslates changed text or link targets", async t => {
   const app = preview(t);
   const doc = app.open("Install\n\n[Guide](first.md)\n\nOld");
   await app.settle();
@@ -325,7 +327,7 @@ test("同一文档编辑后复用位置变化的未改段落，替换正文或�
   assert.deepEqual(app.sent.slice(5), ["New", "Install", "Guide"]);
 });
 
-test("切换同名预览会撤销旧请求，返回时自动续译并丢弃迟到的结果", async t => {
+test("switching previews cancels the old request, resumes on return and drops late results", async t => {
   const app = preview(t);
   let release!: () => void;
   const late = new Promise<void>(resolve => { release = resolve; });
@@ -349,7 +351,7 @@ test("切换同名预览会撤销旧请求，返回时自动续译并丢弃迟�
   assert.deepEqual(app.errors, []);
 });
 
-test("失败后停止自动请求，显式重试仅发送未完成段落", async t => {
+test("stops automatic requests after a failure and retries only unfinished paragraphs", async t => {
   const app = preview(t);
   app.setResponse(async text => {
     if (text === "Second" && app.sent.length <= 2) {
@@ -375,7 +377,7 @@ test("失败后停止自动请求，显式重试仅发送未完成段落", async
   assert.match(app.notices[0], /no unfinished translations/);
 });
 
-test("用户取消后保持暂停，直到手动重试", async t => {
+test("stays paused after the user cancels until a manual retry", async t => {
   const app = preview(t);
   app.setResponse(async (_text, signal) => new Promise((_resolve, reject) => {
     signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
@@ -393,7 +395,7 @@ test("用户取消后保持暂停，直到手动重试", async t => {
   assert.deepEqual(app.errors, []);
 });
 
-test("短时间内完成多段翻译只刷新一次预览", async t => {
+test("refreshes the preview once for translations that finish close together", async t => {
   const app = preview(t);
   const doc = app.open("First\n\nSecond\n\nThird\n\nFourth");
   await app.settle();
@@ -403,7 +405,7 @@ test("短时间内完成多段翻译只刷新一次预览", async t => {
   assert.equal(app.render(doc).match(/译文/g)?.length, 4);
 });
 
-test("动态预览在同名文件间跳转，不依赖标签标题或焦点变化", async t => {
+test("follows a dynamic preview between files with the same name without a title or focus change", async t => {
   const app = preview(t);
   const first = app.open("First");
   const second = app.open("Second");
@@ -419,7 +421,7 @@ test("动态预览在同名文件间跳转，不依赖标签标题或焦点变�
   assert.deepEqual(app.errors, []);
 });
 
-test("重复段落按出现位置分别显示，编辑后不串用旧译文", async t => {
+test("keeps repeated paragraphs separate by position and never swaps their translations after an edit", async t => {
   const app = preview(t);
   app.setResponse(async () => Response.json([[[`译文${app.sent.length}`]]]));
   const doc = app.open("Same\n\nSame");
@@ -430,8 +432,8 @@ test("重复段落按出现位置分别显示，编辑后不串用旧译文", as
   assert.match(app.render(doc), /译文3/);
 });
 
-for (const action of ["停用", "编辑", "关闭", "修改设置"]) {
-  test(`${action}后到达的响应不会恢复旧译文`, async t => {
+for (const action of ["disabling", "editing", "closing", "changing settings"]) {
+  test(`a response that arrives after ${action} does not restore the old translation`, async t => {
     const app = preview(t);
     let signal!: AbortSignal;
     let release!: () => void;
@@ -443,10 +445,10 @@ for (const action of ["停用", "编辑", "关闭", "修改设置"]) {
     });
     const doc = app.open("Old");
     await app.settle();
-    if (action === "停用") await app.command("disableAutomatic");
-    if (action === "编辑") app.edit(doc, "New");
-    if (action === "关闭") app.close(doc);
-    if (action === "修改设置") app.configure("targetLanguage", "de");
+    if (action === "disabling") await app.command("disableAutomatic");
+    if (action === "editing") app.edit(doc, "New");
+    if (action === "closing") app.close(doc);
+    if (action === "changing settings") app.configure("targetLanguage", "de");
     assert.equal(signal.aborted, true);
     release();
     await setImmediate();
@@ -455,7 +457,7 @@ for (const action of ["停用", "编辑", "关闭", "修改设置"]) {
   });
 }
 
-test("动态预览返回已完成的同名页面时停止上一页的请求", async t => {
+test("returning a dynamic preview to a finished page stops the request for the previous page", async t => {
   const app = preview(t);
   const first = app.open("First");
   const second = app.open("Second");
@@ -476,7 +478,7 @@ test("动态预览返回已完成的同名页面时停止上一页的请求", as
   assert.deepEqual(app.errors, []);
 });
 
-test("状态栏显示紧凑短码并实时反映翻译中、暂停、AI 模型与停用状态", async t => {
+test("the status bar shows the language code and follows the translating, paused, AI and disabled states", async t => {
   const app = preview(t);
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -509,14 +511,14 @@ test("状态栏显示紧凑短码并实时反映翻译中、暂停、AI 模型�
     "translationReview.retry",
   ]);
 
-  // 编辑暂停文档后状态立即恢复，重新翻译完成后回到就绪图标
+  // Editing a paused document resumes it at once, and the ready icon returns after translation.
   release();
   app.edit(doc, "Fast");
   assert.equal(app.statusBar.text, "$(globe) zh-CN");
   await app.settle();
   assert.equal(app.statusBar.text, "$(globe) zh-CN");
 
-  // 切换到 AI 显示 sparkle 与模型名，不泄露 apiKey
+  // AI shows the sparkle icon and the model name but never the API key.
   app.configure("apiKey", "sk-secret-do-not-leak");
   app.configure("source", "ai");
   assert.equal(app.statusBar.text, "$(sparkle) zh-CN");
@@ -525,20 +527,20 @@ test("状态栏显示紧凑短码并实时反映翻译中、暂停、AI 模型�
   assert.doesNotMatch(aiTooltip.value, /sk-secret-do-not-leak/);
   assert.match(aiTooltip.value, /\[AI Settings\]\(command:translationReview\.configure\)/);
 
-  // 停用时显示 eye-closed 并提供 Enable 快捷入口
+  // Disabled shows eye-closed and offers Enable.
   await app.command("disableAutomatic");
   assert.equal(app.statusBar.text, "$(eye-closed) zh-CN");
   const disabledTooltip = app.statusBar.tooltip as MarkdownString;
   assert.match(disabledTooltip.value, /\[Enable\]\(command:translationReview\.translate\)/);
   assert.doesNotMatch(disabledTooltip.value, /command:translationReview\.retry/);
 
-  // 设置损坏时回退到警告提示并指向配置页
+  // Broken settings show a warning that leads to Settings.
   app.configure("targetLanguage", 123);
   assert.equal(app.statusBar.text, "$(warning) Translation settings");
   assert.equal(app.statusBar.command, "translationReview.configure");
 });
 
-test("语言选择器按当前/常用/全部无重复分组且支持代码搜索", async t => {
+test("the language picker groups current, common and all languages without duplicates and searches by code", async t => {
   const app = preview(t, false);
   app.setQuickPick((items, options) => {
     assert.equal(options.matchOnDescription, true);
@@ -552,7 +554,7 @@ test("语言选择器按当前/常用/全部无重复分组且支持代码搜索
   await app.command("selectTargetLanguage");
   assert.equal(app.statusBar.text, "$(eye-closed) ja");
 
-  // AI 模式才展示 Custom language 入口，支持自定义输入
+  // Only AI offers a custom language.
   app.configure("source", "ai");
   app.setQuickPick(items => {
     const separators = items.filter(item => item.kind === -1).map(item => item.label);
@@ -564,21 +566,21 @@ test("语言选择器按当前/常用/全部无重复分组且支持代码搜索
   assert.equal(app.statusBar.text, "$(eye-closed) Classical Chinese");
 });
 
-test("切到 AI 时仅在配置未完成时自动打开设置页", async t => {
+test("switching to AI opens Settings only when its configuration is incomplete", async t => {
   const app = preview(t, false);
   app.setQuickPick(items => items.find(item => item.source === "ai"));
 
-  // 默认 OpenAI 缺 apiKey -> 自动打开设置页
+  // The default OpenAI endpoint without a key opens Settings.
   await app.command("selectSource");
   assert.deepEqual(app.openedSettings, ["translationReview"]);
 
-  // 切回 Google，再填好 apiKey 后切到 AI -> 静默切换不弹设置页
+  // With a key in place, switching from Google back to AI stays silent.
   app.configure("source", "google");
   app.configure("apiKey", "sk-ready");
   await app.command("selectSource");
   assert.deepEqual(app.openedSettings, ["translationReview"]);
 
-  // 本地服务免密且有模型 -> 同样静默切换
+  // A local service with a model and no key is also silent.
   app.configure("source", "google");
   app.configure("endpoint", "http://localhost:11434/v1/chat/completions");
   app.configure("apiKey", "");

@@ -13,7 +13,8 @@ function sameContent(a: Paragraph, b: Paragraph): boolean {
   return a.text === b.text && a.formatting === b.formatting;
 }
 
-// 行号随编辑变化。只有前后都唯一的相同段落可以跨位置复用，避免把重复段落的不同译文混在一起。
+// Line numbers change with edits. Reuse a translation at a new position only if the paragraph is unique before and
+// after, so that repeated paragraphs never swap their translations.
 function uniqueParagraphs(paragraphs: readonly Paragraph[]) {
   const unique = new Map<string, Paragraph | undefined>();
   for (const paragraph of paragraphs) {

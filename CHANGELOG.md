@@ -1,98 +1,70 @@
-# 更新记录
+# Changelog
 
-## 未发布
+## Unreleased
 
-- 默认翻译源改为 Google Translate，设置和来源选择器中也将其排在首位。已明确选择 AI 的用户继续使用 AI，失败时不会自动切换服务。
-- AI 默认模型更新为 `gpt-6-luna`，保留用户指定的模型。根据 [OpenAI 停用公告](https://developers.openai.com/api/docs/deprecations)，`gpt-4o-mini` 将于 2027 年 1 月 14 日停用。
+- Google translations read more naturally. Paragraphs with bold text, links or inline code are now translated whole, with far fewer requests.
+- Bold text, links and inline code can move to fit the word order of your language.
+- One bad translation no longer stops the rest of the document, and valid translations are kept.
+- AI translations of long documents appear sooner.
+- Line wraps in the source no longer leave stray spaces in translations.
+- The extension starts faster.
+- Error messages explain redirected requests, which often mean that Google is blocking a network or proxy.
+- The documentation is now in English.
+
+## 0.5.16
+
+- The status bar shows the language code and the current state. Hover over it for all controls.
+- The language list is grouped and can be searched by language code.
+- Switching to AI opens Settings only if something is missing.
+
+## 0.5.15
+
+- New icons.
+
+## 0.5.14
+
+- Google Translate is the default service. If you had already selected AI, nothing changes.
+- The default AI model is `gpt-6-luna`.
 
 ## 0.5.13
 
-- 增加 **Retry Unfinished Translations** 命令。请求失败或手动取消后，可以保留已完成的译文并补译剩余段落。
-- 修复重复执行启用或停用命令会反转状态的问题。状态栏提示和无障碍标签会说明自动翻译是否开启。
-- 切换预览后返回时，继续因切换而中断的翻译。编辑同一份文档时，复用可以唯一匹配且格式未变的已完成译文。
-- 合并短时间内的多次刷新，减少整份预览重复渲染。译文使用随主题变化的分隔线。任务结束后不再额外弹出完成通知。
-- 默认 OpenAI 服务未填写密钥时在本地提示，避免发送正文。AI 和 Google 都会在发出首个请求前检查所有待翻译段落。
-- 推迟语言识别模块的初始化，同一文档内的相同文本只分析一次。停用自动翻译时跳过段落提取。
-- 新增 `npm run check` 和扩展入口回归测试，更新中文使用指南和预览示例。
+- New command: **Retry Unfinished Translations**.
+- Finished translations are kept after an error, a pause, an edit or a switch between previews.
+- A missing OpenAI key is reported before any text is sent.
 
 ## 0.5.12
 
-- 在请求前识别段落的主要语言，跳过已符合目标语言的文字，区分简体与繁体中文。判断短标题时参考文档中可靠的语言证据。
-- 关闭自动翻译时取消未完成请求、清空译文缓存并恢复原始预览。再次开启时重新翻译。
-- 目标语言选择列表只显示英文名称。
-- 正文和 Front Matter 中与原文相同的译文不再重复显示，已完成的结果仍会缓存。
+- Text already in your language is skipped. Simplified and Traditional Chinese are told apart.
+- Turning translation off restores the original preview.
 
 ## 0.5.6
 
-- 增加默认开启的用户设置 `translationReview.automatic`，控制窗口启动时的自动翻译状态。更改后重载窗口生效，眼睛按钮仅控制当前会话。
+- New setting: `translationReview.automatic` controls whether translation is on when VS Code starts.
 
 ## 0.5.5
 
-- 窗口启动时默认开启自动翻译。打开 Markdown 预览即可开始翻译，手动停用后保持到重载窗口。
-- 更新扩展图标和预览工具栏的眼睛图标，适配浅色和深色主题。蓝色表示已停用，红色表示已启用。
+- Translation is on by default.
 
 ## 0.5.2
 
-- 选择 AI 服务或遇到认证错误时，可以直接打开用户设置，统一配置接口、模型和密钥。
-- 改用明文用户设置 `translationReview.apiKey`，移除单独设置密钥的命令。旧版 SecretStorage 中的密钥不会被读取或迁移。
-
-## 0.5.1
-
-- 增加由版本标签触发的 GitHub Actions 发布流程。校验版本、类型和测试后，通过 OIDC 发布到 Marketplace。
+- The API key moved to the `translationReview.apiKey` user setting. Keys saved by earlier versions are not carried over.
 
 ## 0.5.0
 
-- 扩展更名为 MarkDown Preview Translate，Marketplace 标识为 `Roland.markdown-preview-translate`。
-- 界面命令、状态栏提示、语言名称、通知和使用指南改为英文。保留原有命令与设置标识、语言别名及翻译行为。
+- Renamed to MarkDown Preview Translate, with an English interface.
 
 ## 0.4.0
 
-- 将预览翻译按钮改为窗口会话级自动翻译开关，启动时默认关闭。
-- 支持跟随预览链接翻译当前文档，包括不同路径下的同名文件。
-- 缓存已完成段落，停用时终止未完成请求并忽略迟到的响应。文档或翻译配置变化时重新处理当前预览。
-
-## 0.3.1
-
-- 将语言和来源选择合并到同一个状态栏入口。点击切换语言，悬停后可更换来源。
-- 修复 AI 自定义语言选项的标识和编译问题。
+- The preview button turns automatic translation on or off.
 
 ## 0.3.0
 
-- 增加 Google 在线翻译选项，不使用 AI 凭据。来源之间不会自动切换。
-- 增加来源和目标语言选择器，目标语言保存在用户设置中。
-- Google 模式在本地保留代码和格式标记，按 Unicode 字符安全分块，更换来源后取消未完成请求。
-
-## 0.2.6
-
-- 短文档合并为一个按段落 ID 匹配的请求，长文档按大小分批，最多并发三批。
-- 提交前校验 ID 和格式标记。失败或取消后保留已完成批次，停止剩余请求并忽略迟到的响应。
-
-## 0.2.5
-
-- 短标题、标签、列表项和表格值的译文与原文并排显示。较长或多行译文放在下方，保留排版和链接目标。
-
-## 0.2.4
-
-- 支持原生 Front Matter 表格的键、简单值和列表项。
-- 保留标题级别、强调、删除线、换行和链接。兼容原生渲染器对缓存标记的修改，避免译文干扰源码行定位。
-
-## 0.2.3
-
-- 翻译期间忽略重复点击。行内代码标记被改动时明确报告错误。
-
-## 0.2.2
-
-- 行内代码由本地还原，不向服务发送代码内容。含行内公式的段落保持原样。
-
-## 0.2.1
-
-- 在内置 Markdown 预览中翻译英文正文，保留图片、SVG、图表、公式、代码、链接和其他渲染扩展。
-- 增加预览标题栏翻译按钮，将译文绑定到文档版本和段落位置。
+- Added Google Translate and the language and service pickers.
 
 ## 0.2.0
 
-- 将独立编辑器改为内置 Markdown 预览中的双语内容块。
+- Translations appear in VS Code's built-in Markdown preview.
 
 ## 0.1.0
 
-- 增加可选的 Markdown 和文本翻译审阅编辑器，支持通过兼容 OpenAI 的接口翻译，保留源文件。
+- First version.

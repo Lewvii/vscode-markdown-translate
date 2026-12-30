@@ -111,7 +111,8 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
       if (isCurrent(active)) return snapshot.translations;
       active.controller.abort();
     }
-    // 动态预览可在同名文件间导航，标签和焦点均不变。渲染只触发检查，发请求前仍核实当前源文件。
+    // A dynamic preview can navigate between files with the same name without changing its tab or focus.
+    // Rendering only schedules a check. The source file is still confirmed before any request is sent.
     const preview = activePreview();
     const dynamic = preview?.input instanceof vscode.TabInputWebview;
     const selected = preview?.input instanceof vscode.TabInputCustom && preview.input.uri.toString() === uri;
@@ -137,7 +138,7 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     const skipped = findTargetLanguageTexts(source.paragraphs.map(item => item.text), settings.targetLanguage);
     const paragraphs = source.paragraphs.filter(item => {
       if (!skipped.has(item.text)) return !source.translations.has(item.id);
-      // 编辑可改变短标题的语言判断，清掉已不应显示的缓存。
+      // An edit can change the detected language of a short heading, so drop a translation that no longer applies.
       if (source.translations.delete(item.id)) scheduleRefresh();
       return false;
     });
@@ -262,7 +263,7 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     if (enabled) await translate(value);
   }
 
-  // 确认动态预览源文件时会暂时切换标签页，忽略由此产生的焦点事件。
+  // Confirming the source of a dynamic preview briefly switches tabs. Ignore the focus events it causes.
   function observePreview(): void {
     if (!routing) scheduleAutomatic();
   }
