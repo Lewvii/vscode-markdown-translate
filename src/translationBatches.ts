@@ -2,8 +2,7 @@ import type { TranslationSegment } from "./segments";
 import { prepareTranslation, type TranslationSettings } from "./translation";
 import { runTranslationQueue } from "./translationQueue";
 
-// Responses are not streamed, so a batch appears only once it is complete. Large batches delay the first translations
-// and are more likely to time out.
+// Small batches let several parts of a long document fill in at the same time and limit what a failed request loses.
 export const MAX_BATCH_BYTES = 8_000;
 const ENVELOPE_BYTES = Buffer.byteLength('{"segments":[]}', "utf8");
 

@@ -53,22 +53,33 @@ class CancellationTokenSource {
 }
 
 type Document = { uri: Uri; version: number; text: string };
-type Extension = { activate(context: { subscriptions: Disposable[] }): { extendMarkdownIt(md: MarkdownIt): MarkdownIt } };
+type Extension = {
+  activate(context: {
+    subscriptions: Disposable[];
+    extensionPath?: string;
+    extension?: { packageJSON?: unknown };
+  }): { extendMarkdownIt(md: MarkdownIt): MarkdownIt };
+};
 
 // Load the production build named by main in package.json. Only the host API and the network are replaced.
 const entry = require.resolve(process.cwd());
 const manifest = process.env.npm_package_json ?? require("node:module").findPackageJSON(".", entry);
-const defaults = JSON.parse(readFileSync(manifest, "utf8")).contributes.configuration.properties;
+const packageJSON = JSON.parse(readFileSync(manifest, "utf8"));
+const defaults = packageJSON.contributes.configuration.properties;
 const requireFromEntry = createRequire(entry);
 const load = compileFunction(readFileSync(entry, "utf8"), ["require", "module", "exports"]);
 
 type QuickPickItem = { label: string; description?: string; detail?: string; kind?: number; picked?: boolean; code?: string; source?: string };
 type QuickPickCall = { items: QuickPickItem[]; options: Record<string, unknown> };
 type StatusBarState = {
+  id: string;
+  priority?: number;
   text?: string;
   tooltip?: unknown;
   command?: string;
   name?: string;
+  color?: unknown;
+  backgroundColor?: unknown;
   accessibilityInformation?: { label: string };
   visible: boolean;
   show(): void;
@@ -76,8 +87,13 @@ type StatusBarState = {
   dispose(): void;
 };
 
+class ThemeColor {
+  constructor(readonly id: string) {}
+}
+
 class MarkdownString {
   value = "";
+  supportHtml?: boolean;
   isTrusted?: boolean | { readonly enabledCommands: readonly string[] };
   appendText(text: string) { this.value += text; }
   appendMarkdown(markdown: string) { this.value += markdown; }
@@ -103,12 +119,7 @@ function preview(t: TestContext, automatic = true) {
   const quickPicks: QuickPickCall[] = [];
   let pickHandler: ((items: QuickPickItem[], options: Record<string, unknown>) => QuickPickItem | undefined) | undefined;
   let inputHandler: ((options: Record<string, unknown>) => string | undefined) | undefined;
-  const statusBar: StatusBarState = {
-    visible: false,
-    show() { this.visible = true; },
-    hide() { this.visible = false; },
-    dispose() { this.visible = false; },
-  };
+  const statusBars = new Map<string, StatusBarState>();
   const sent: string[] = [];
   let refreshes = 0;
   let progress: CancellationTokenSource | undefined;
@@ -121,7 +132,8 @@ function preview(t: TestContext, automatic = true) {
   });
   const host = {
     Disposable, EventEmitter, Uri, TabInputCustom, TabInputText, TabInputWebview,
-    CancellationTokenSource, StatusBarAlignment: { Left: 1, Right: 2 }, ProgressLocation: {},
+    CancellationTokenSource, ThemeColor,
+    StatusBarAlignment: { Left: 1, Right: 2 }, ProgressLocation: {},
     QuickPickItemKind: { Separator: -1, Default: 0 },
     ConfigurationTarget: { Global: 1 },
     MarkdownString,
@@ -161,7 +173,16 @@ function preview(t: TestContext, automatic = true) {
     },
     window: {
       visibleTextEditors,
-      createStatusBarItem: () => statusBar,
+      createStatusBarItem: (id: string, _alignment?: number, priority?: number) => {
+        const item: StatusBarState = {
+          id, priority, visible: false,
+          show() { this.visible = true; },
+          hide() { this.visible = false; },
+          dispose() { this.visible = false; },
+        };
+        statusBars.set(id, item);
+        return item;
+      },
       onDidChangeActiveTextEditor: tabs.event,
       tabGroups: { activeTabGroup: group, all: [group], onDidChangeTabs: tabs.event, onDidChangeTabGroups: tabs.event },
       withProgress: (_options: unknown, run: (reporter: unknown, token: unknown) => Promise<void>) => {
@@ -200,7 +221,11 @@ function preview(t: TestContext, automatic = true) {
   };
   const mod = { exports: {} as Extension };
   load((name: string) => name === "vscode" ? host : requireFromEntry(name), mod, mod.exports);
-  const md = mod.exports.activate({ subscriptions }).extendMarkdownIt(new MarkdownIt());
+  const md = mod.exports.activate({
+    subscriptions,
+    extensionPath: process.cwd(),
+    extension: { packageJSON },
+  }).extendMarkdownIt(new MarkdownIt());
   t.after(() => { for (const item of subscriptions) item.dispose(); });
 
   function render(document: Document) {
@@ -211,8 +236,9 @@ function preview(t: TestContext, automatic = true) {
     tabs.fire();
     return render(document);
   }
+  const statusBar = statusBars.get("translationReview.targetLanguage")!;
   return {
-    sent, errors, notices, statusBar, openedSettings, quickPicks, render, focus,
+    sent, errors, notices, statusBar, statusBars, openedSettings, quickPicks, render, focus,
     get refreshes() { return refreshes; },
     setResponse(handler: typeof respond) { respond = handler; },
     setQuickPick(handler: typeof pickHandler) { pickHandler = handler; },
@@ -478,7 +504,7 @@ test("returning a dynamic preview to a finished page stops the request for the p
   assert.deepEqual(app.errors, []);
 });
 
-test("the status bar shows the language code and follows the translating, paused, AI and disabled states", async t => {
+test("the status bar shows the static anime mark and language code across translating, paused, AI and disabled states", async t => {
   const app = preview(t);
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -493,14 +519,21 @@ test("the status bar shows the language code and follows the translating, paused
   });
 
   const doc = app.open("Slow");
+  assert.equal(app.statusBars.size, 1);
   assert.equal(app.statusBar.visible, true);
-  assert.equal(app.statusBar.text, "$(globe) zh-CN");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) zh-CN · Google");
+  assert.equal(app.statusBar.command, "translationReview.selectTargetLanguage");
+  const initialTooltip = app.statusBar.tooltip as MarkdownString;
+  assert.equal(initialTooltip.supportHtml, true);
+  assert.match(initialTooltip.value, /data:image\/png;base64,/);
   await app.settle();
-  assert.equal(app.statusBar.text, "$(loading~spin) zh-CN");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) $(loading~spin) zh-CN · Google");
 
   app.cancel();
   await setImmediate();
-  assert.equal(app.statusBar.text, "$(debug-pause) zh-CN");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) $(debug-pause) zh-CN · Google");
+  assert.equal(app.statusBar.command, "translationReview.retry");
+  assert.deepEqual(app.statusBar.backgroundColor, new ThemeColor("statusBarItem.warningBackground"));
   const pausedTooltip = app.statusBar.tooltip as MarkdownString;
   assert.match(pausedTooltip.value, /Paused/);
   assert.match(pausedTooltip.value, /\[Retry unfinished\]\(command:translationReview\.retry\)/);
@@ -511,25 +544,27 @@ test("the status bar shows the language code and follows the translating, paused
     "translationReview.retry",
   ]);
 
-  // Editing a paused document resumes it at once, and the ready icon returns after translation.
+  // Editing a paused document resumes it at once, and the ready state returns after translation.
   release();
   app.edit(doc, "Fast");
-  assert.equal(app.statusBar.text, "$(globe) zh-CN");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) zh-CN · Google");
+  assert.deepEqual(app.statusBar.backgroundColor, undefined);
   await app.settle();
-  assert.equal(app.statusBar.text, "$(globe) zh-CN");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) zh-CN · Google");
 
-  // AI shows the sparkle icon and the model name but never the API key.
+  // AI shows the AI source tag and the model name but never the API key.
   app.configure("apiKey", "sk-secret-do-not-leak");
   app.configure("source", "ai");
-  assert.equal(app.statusBar.text, "$(sparkle) zh-CN");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) zh-CN · AI");
   const aiTooltip = app.statusBar.tooltip as MarkdownString;
   assert.match(aiTooltip.value, /AI Provider \(gpt-6-luna\)/);
   assert.doesNotMatch(aiTooltip.value, /sk-secret-do-not-leak/);
   assert.match(aiTooltip.value, /\[AI Settings\]\(command:translationReview\.configure\)/);
 
-  // Disabled shows eye-closed and offers Enable.
+  // Disabled keeps the static mark, labels the source Off, and offers Enable in the tooltip.
   await app.command("disableAutomatic");
-  assert.equal(app.statusBar.text, "$(eye-closed) zh-CN");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) zh-CN · Off");
+  assert.equal(app.statusBar.command, "translationReview.selectTargetLanguage");
   const disabledTooltip = app.statusBar.tooltip as MarkdownString;
   assert.match(disabledTooltip.value, /\[Enable\]\(command:translationReview\.translate\)/);
   assert.doesNotMatch(disabledTooltip.value, /command:translationReview\.retry/);
@@ -538,6 +573,7 @@ test("the status bar shows the language code and follows the translating, paused
   app.configure("targetLanguage", 123);
   assert.equal(app.statusBar.text, "$(warning) Translation settings");
   assert.equal(app.statusBar.command, "translationReview.configure");
+  assert.deepEqual(app.statusBar.backgroundColor, new ThemeColor("statusBarItem.warningBackground"));
 });
 
 test("the language picker groups current, common and all languages without duplicates and searches by code", async t => {
@@ -552,7 +588,7 @@ test("the language picker groups current, common and all languages without dupli
     return items.find(item => item.code === "ja");
   });
   await app.command("selectTargetLanguage");
-  assert.equal(app.statusBar.text, "$(eye-closed) ja");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) ja · Off");
 
   // Only AI offers a custom language.
   app.configure("source", "ai");
@@ -563,7 +599,7 @@ test("the language picker groups current, common and all languages without dupli
   });
   app.setInputBox(() => "Classical Chinese");
   await app.command("selectTargetLanguage");
-  assert.equal(app.statusBar.text, "$(eye-closed) Classical Chinese");
+  assert.equal(app.statusBar.text, "$(translation-review-mark) Classical Chinese · Off");
 });
 
 test("switching to AI opens Settings only when its configuration is incomplete", async t => {

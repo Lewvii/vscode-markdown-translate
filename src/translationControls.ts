@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import * as path from "node:path";
 import * as vscode from "vscode";
 
 import { userSetting } from "./configuration";
@@ -11,6 +13,7 @@ export type TranslationControlState = {
 
 type SourcePick = vscode.QuickPickItem & { source: "ai" | "google" };
 type LanguagePick = vscode.QuickPickItem & { code?: string };
+type CommandContribution = { readonly command?: unknown; readonly icon?: unknown };
 
 const customLanguageCode = "__custom__";
 const commonLanguageCodes = new Set(["zh-CN", "zh-TW", "en", "ja", "ko"]);
@@ -41,13 +44,29 @@ function needsAiConfiguration(): boolean {
   }
 }
 
-function statusPrefix(state: TranslationControlState, source: string): string {
-  if (state.kind === "disabled") return "$(eye-closed)";
-  if (state.kind === "translating") return "$(loading~spin)";
-  if (state.kind === "paused") return "$(debug-pause)";
-  if (source === "ai") return "$(sparkle)";
-  if (source === "google") return "$(globe)";
-  return "$(warning)";
+function loadCommandIconDataUris(context: vscode.ExtensionContext): ReadonlyMap<string, string> {
+  const icons = new Map<string, string>();
+  const root = context.extensionPath;
+  const commands = (context.extension?.packageJSON as { contributes?: { commands?: unknown } } | undefined)?.contributes?.commands;
+  if (typeof root !== "string" || !Array.isArray(commands)) return icons;
+  const resolvedRoot = path.resolve(root);
+  for (const entry of commands as readonly CommandContribution[]) {
+    if (typeof entry.command !== "string") continue;
+    const icon = typeof entry.icon === "string"
+      ? entry.icon
+      : (typeof entry.icon === "object" && entry.icon !== null && "dark" in entry.icon && typeof entry.icon.dark === "string"
+        ? entry.icon.dark
+        : undefined);
+    if (!icon || !icon.toLowerCase().endsWith(".png")) continue;
+    const fullPath = path.resolve(resolvedRoot, icon);
+    if (path.relative(resolvedRoot, fullPath).startsWith("..")) continue;
+    try {
+      icons.set(entry.command, `data:image/png;base64,${readFileSync(fullPath).toString("base64")}`);
+    } catch {
+      // Ignore unreadable optional tooltip thumbnail.
+    }
+  }
+  return icons;
 }
 
 function statusSummary(state: TranslationControlState): { readonly title: string; readonly speech: string } {
@@ -61,6 +80,13 @@ function statusSummary(state: TranslationControlState): { readonly title: string
     case "idle":
       return { title: "Enabled", speech: "Automatic translation enabled." };
   }
+}
+
+function sourceTag(state: TranslationControlState, source: string): string {
+  if (state.kind === "disabled") return "Off";
+  if (source === "google") return "Google";
+  if (source === "ai") return "AI";
+  return source || "Invalid";
 }
 
 function languageItem(language: ResolvedTranslationLanguage, picked = false): LanguagePick {
@@ -122,9 +148,17 @@ export function registerTranslationControls(
   context: vscode.ExtensionContext,
   readState: () => TranslationControlState,
 ): () => void {
-  const languageStatus = vscode.window.createStatusBarItem("translationReview.targetLanguage", vscode.StatusBarAlignment.Right, 100);
+  const statusBar = vscode.window.createStatusBarItem("translationReview.targetLanguage", vscode.StatusBarAlignment.Right, 1000);
   const cancellation = new vscode.CancellationTokenSource();
-  languageStatus.name = "MarkDown Preview Translate";
+  const commandIcons = loadCommandIconDataUris(context);
+  let barVisible = false;
+
+  statusBar.name = "MarkDown Preview Translate";
+
+  const applyVisibility = (): void => {
+    if (barVisible) statusBar.show();
+    else statusBar.hide();
+  };
 
   const refreshContent = (): void => {
     let source: string;
@@ -135,10 +169,12 @@ export function registerTranslationControls(
       targetLanguage = userSetting("targetLanguage").trim();
       if (source === "ai") model = userSetting("model").trim();
     } catch (error) {
-      languageStatus.text = "$(warning) Translation settings";
-      languageStatus.tooltip = error instanceof Error ? error.message : "Check your translation settings.";
-      languageStatus.accessibilityInformation = undefined;
-      languageStatus.command = "translationReview.configure";
+      statusBar.text = "$(warning) Translation settings";
+      statusBar.tooltip = error instanceof Error ? error.message : "Check your translation settings.";
+      statusBar.accessibilityInformation = undefined;
+      statusBar.command = "translationReview.configure";
+      statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+      applyVisibility();
       return;
     }
 
@@ -151,10 +187,27 @@ export function registerTranslationControls(
     const sourceLabel = sourceChoice?.label ?? (source || "Not set");
     const sourceDetail = source === "ai" && model ? `${sourceLabel} (${model})` : sourceLabel;
     const summary = statusSummary(state);
+    const label = `${shortTarget} · ${sourceTag(state, source)}`;
 
-    languageStatus.command = "translationReview.selectTargetLanguage";
-    languageStatus.text = `${statusPrefix(state, source)} ${shortTarget}`;
-    languageStatus.accessibilityInformation = {
+    if (!sourceChoice && state.kind !== "disabled") {
+      statusBar.text = `$(translation-review-mark) $(warning) ${shortTarget}`;
+      statusBar.command = "translationReview.configure";
+      statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+    } else if (state.kind === "translating") {
+      statusBar.text = `$(translation-review-mark) $(loading~spin) ${label}`;
+      statusBar.command = "translationReview.selectTargetLanguage";
+      statusBar.backgroundColor = undefined;
+    } else if (state.kind === "paused") {
+      statusBar.text = `$(translation-review-mark) $(debug-pause) ${label}`;
+      statusBar.command = "translationReview.retry";
+      statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+    } else {
+      statusBar.text = `$(translation-review-mark) ${label}`;
+      statusBar.command = "translationReview.selectTargetLanguage";
+      statusBar.backgroundColor = undefined;
+    }
+
+    statusBar.accessibilityInformation = {
       label: `Translate to ${targetName} via ${sourceLabel}. ${summary.speech}`,
     };
 
@@ -176,7 +229,15 @@ export function registerTranslationControls(
     }
 
     const tooltip = new vscode.MarkdownString();
-    tooltip.appendMarkdown(`**MarkDown Preview Translate** · ${summary.title}\n\n`);
+    const badgeUri = commandIcons.get(
+      state.kind === "disabled" ? "translationReview.translate" : "translationReview.disableAutomatic",
+    );
+    if (badgeUri) {
+      tooltip.supportHtml = true;
+      tooltip.appendMarkdown(`<img src="${badgeUri}" width="24" height="24" /> **MarkDown Preview Translate** · ${summary.title}\n\n`);
+    } else {
+      tooltip.appendMarkdown(`**MarkDown Preview Translate** · ${summary.title}\n\n`);
+    }
     tooltip.appendText(`Target: ${targetDetail}`);
     tooltip.appendMarkdown("  \n");
     tooltip.appendText(`Source: ${sourceDetail}`);
@@ -187,24 +248,21 @@ export function registerTranslationControls(
       tooltip.appendText(sourceChoice.detail);
     }
     tooltip.isTrusted = { enabledCommands: actions.map(([, command]) => command) };
-    languageStatus.tooltip = tooltip;
+    statusBar.tooltip = tooltip;
+    applyVisibility();
   };
 
   const refreshVisibility = (): void => {
     const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    const visible = isMarkdownPreview(input)
+    barVisible = isMarkdownPreview(input)
       || (input instanceof vscode.TabInputText && vscode.workspace.textDocuments.some((document) =>
         !document.isClosed && document.languageId === "markdown" && document.uri.toString() === input.uri.toString()));
-    if (visible) {
-      refreshContent();
-      languageStatus.show();
-    } else {
-      languageStatus.hide();
-    }
+    if (barVisible) refreshContent();
+    else applyVisibility();
   };
 
   context.subscriptions.push(
-    languageStatus,
+    statusBar,
     new vscode.Disposable(() => {
       cancellation.cancel();
       cancellation.dispose();

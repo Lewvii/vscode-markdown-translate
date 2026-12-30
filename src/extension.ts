@@ -32,6 +32,7 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
   let dynamicDocument: { tab: vscode.Tab; document: vscode.TextDocument } | undefined;
   let automaticTimer: NodeJS.Timeout | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
+  let refreshedAt = 0;
   let pending: "automatic" | "retry" | undefined;
 
   function activeDocument(): vscode.TextDocument | undefined {
@@ -78,13 +79,15 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     }, 150);
   }
 
+  // Show the first translation at once, then combine the ones that arrive close together.
   function scheduleRefresh(): void {
-    refreshTimer ??= setTimeout(refresh, 200);
+    refreshTimer ??= setTimeout(refresh, Math.max(0, refreshedAt + 200 - Date.now()));
   }
 
   function refresh(): void {
     clearTimeout(refreshTimer);
     refreshTimer = undefined;
+    refreshedAt = Date.now();
     if (disposed) return;
     void vscode.commands.executeCommand("markdown.preview.refresh").then(undefined, () => {
       void vscode.window.showErrorMessage("Could not refresh the built-in Markdown preview. Please reopen it.");

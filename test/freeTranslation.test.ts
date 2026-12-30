@@ -243,7 +243,7 @@ for (const { name, body } of invalidResponses) {
 }
 
 for (const status of [302, 401, 403, 429, 500]) {
-  test(`sanitizes HTTP ${status} without retrying`, async t => {
+  test(`sanitizes HTTP ${status} and retries only a temporary server error`, async t => {
     let requests = 0;
     mockFetch(t, async () => {
       requests++;
@@ -255,9 +255,34 @@ for (const status of [302, 401, 403, 429, 500]) {
       if (status === 302) assert.match(error.message, /blocking this network or proxy/);
       return true;
     });
-    assert.equal(requests, 1);
+    assert.equal(requests, status === 500 ? 2 : 1);
   });
 }
+
+test("recovers from a temporary server error without disturbing other paragraphs", async t => {
+  const sent: string[] = [];
+  mockFetch(t, async url => {
+    const text = url.searchParams.get("q") ?? "";
+    sent.push(text);
+    if (text === "b" && sent.filter(value => value === "b").length === 1) return new Response(null, { status: 500 });
+    return Response.json([[["好"]]]);
+  });
+  const published: string[] = [];
+  const segments = ["a", "b", "c", "d", "e"].map(id => ({ id, text: id, markers: [] }));
+  await translateFreeSegments(segments, "zh-CN", new AbortController().signal, batch => published.push(...batch.keys()));
+  assert.deepEqual(published.sort(), ["a", "b", "c", "d", "e"]);
+  assert.equal(sent.length, 6);
+});
+
+test("does not split a paragraph into more requests while the service is failing", async t => {
+  let requests = 0;
+  mockFetch(t, async () => {
+    requests++;
+    return new Response(null, { status: 503 });
+  });
+  await assert.rejects(translateFreeSegments([formatted], "zh-CN", new AbortController().signal, () => assert.fail("published")), /HTTP 503/);
+  assert.equal(requests, 2);
+});
 
 test("sanitizes rejected fetch and malformed JSON errors", async t => {
   let requests = 0;
@@ -365,7 +390,7 @@ test("does not publish a partially translated long segment if a later chunk fail
     return new Response("private provider body", { status: 500 });
   });
   await assert.rejects(translateFreeSegments([{ id: "long", text: "a".repeat(4_000), markers: [] }], "en", new AbortController().signal, () => assert.fail("partial segment published")), /HTTP 500/);
-  assert.equal(requests, 2);
+  assert.equal(requests, 3);
 });
 
 test("empty work and pre-cancelled work never contact Google", async t => {

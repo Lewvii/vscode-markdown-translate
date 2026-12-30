@@ -1,9 +1,11 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { markerPattern, preservesFormatting, validateSegments, type TranslationSegment } from "./segments";
 import { requestJson } from "./translationHttp";
 import { resolveTargetLanguage } from "./translationLanguages";
 import { runTranslationQueue, TranslationItemError } from "./translationQueue";
 
 const MAX_CHUNK_BYTES = 1_500;
+const RETRY_DELAY = 300;
 const localPart = new RegExp(`${markerPattern.source}|[^\\S ]+| {2,}`, "g");
 
 function* chunks(text: string): Generator<string> {
@@ -43,17 +45,26 @@ function parseTranslation(value: unknown): string {
   return text;
 }
 
+// Google sometimes fails a single request and accepts the same text a moment later.
+class TemporaryError extends TranslationItemError {}
+
 function httpError(status: number): Error {
   if (status === 429) return new Error("The free translation service rate limit was exceeded. Try again manually later.");
   if (status === 401 || status === 403) return new Error("Access to the free translation service was denied. Try again manually later.");
   if (status >= 300 && status < 400) return new Error("Google redirected the request instead of translating it. It may be blocking this network or proxy. Try again later or use another network.");
-  return new Error(`The free translation service returned HTTP ${status}. Try again manually later.`);
+  const message = `The free translation service returned HTTP ${status}. Try again manually later.`;
+  return status >= 500 ? new TemporaryError(message) : new Error(message);
 }
 
 async function requestTranslation(text: string, language: string, signal: AbortSignal): Promise<string> {
   const url = new URL("https://translate.googleapis.com/translate_a/single");
   url.search = new URLSearchParams({ client: "gtx", sl: "auto", tl: language, dt: "t", q: text }).toString();
-  return parseTranslation(await requestJson(url, { method: "GET" }, signal, httpError));
+  const request = () => requestJson(url, { method: "GET" }, signal, httpError);
+  return parseTranslation(await request().catch(async (error: unknown) => {
+    if (!(error instanceof TemporaryError)) throw error;
+    await delay(RETRY_DELAY, undefined, { signal });
+    return request();
+  }));
 }
 
 const emptyPair = /<b(\d+)>\s*<\/b\1>/;
@@ -80,7 +91,7 @@ async function translateWhole(segment: TranslationSegment, language: string, sig
   try {
     response = await requestTranslation(request.encoded, language, signal);
   } catch (error) {
-    if (error instanceof TranslationItemError) return undefined;
+    if (error instanceof TranslationItemError && !(error instanceof TemporaryError)) return undefined;
     throw error;
   }
   response = response.replace(/<[^<>]*>/g, tag => tag.replace(/\s+/g, "").toLowerCase());
@@ -127,9 +138,9 @@ export async function translateFreeSegments(
   const language = resolveTargetLanguage(targetLanguage);
   if (!language) throw new Error("Free translation does not support this target language. Choose a language from the list or switch to AI translation.");
   validateSegments(segments);
-  await runTranslationQueue(segments, signal, async (segment, workerSignal) => {
+  await runTranslationQueue(segments, signal, async (segment, workerSignal, publish) => {
     const translation = await translateWhole(segment, language.code, workerSignal)
       ?? await translateText(segment.text, language.code, workerSignal);
-    return new Map([[segment.id, translation]]);
+    publish(new Map([[segment.id, translation]]));
   }, onBatch);
 }

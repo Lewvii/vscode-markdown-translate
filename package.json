@@ -45,6 +45,15 @@
     "markdown.previewStyles": [
       "./media/translation.css"
     ],
+    "icons": {
+      "translation-review-mark": {
+        "description": "MarkDown Preview Translate status bar mark",
+        "default": {
+          "fontPath": "./media/eye-icons.woff",
+          "fontCharacter": "\\e001"
+        }
+      }
+    },
     "commands": [
       {
         "command": "translationReview.translate",

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- AI translations appear paragraph by paragraph while the model is still writing. Services that cannot stream still work.
+- A long AI reply no longer times out while it keeps making progress.
+- The first translation shows up as soon as it is ready.
+- A temporary Google error is retried once and no longer stops the rest of the document.
+
+## 0.5.17
+
 - Google translations read more naturally. Paragraphs with bold text, links or inline code are now translated whole, with far fewer requests.
 - Bold text, links and inline code can move to fit the word order of your language.
 - One bad translation no longer stops the rest of the document, and valid translations are kept.

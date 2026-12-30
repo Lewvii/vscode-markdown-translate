@@ -101,7 +101,7 @@ test("sends one ID-addressed request without local metadata and accepts reordere
       const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       assert(payload !== null && typeof payload === "object");
       assert("model" in payload && payload.model === "local-model");
-      assert("stream" in payload && payload.stream === false);
+      assert("stream" in payload && payload.stream === true);
       assert(!("response_format" in payload));
       assert("messages" in payload && Array.isArray(payload.messages));
       const userMessage: unknown = payload.messages.find((message: unknown) => message !== null && typeof message === "object" && "role" in message && message.role === "user");
@@ -188,7 +188,7 @@ for (const entry of [
   { name: "damaged markers", segments: [{ id: "first", text: "有效译文" }, { id: "second", text: "没有标记" }], kept: ["first"], error: /formatting markers/ },
   { name: "blank text", segments: [{ id: "first", text: "有效译文" }, { id: "second", text: " " }], kept: ["first"], error: /empty translation/ },
   { name: "a missing segment", segments: [{ id: "first", text: "有效译文" }], kept: ["first"], error: /incompatible response format/ },
-  { name: "an unknown ID", segments: [{ id: "first", text: "有效译文" }, { id: "other", text: "错位" }], kept: [], error: /incompatible response format/ },
+  { name: "an unknown ID", segments: [{ id: "first", text: "有效译文" }, { id: "other", text: "错位" }], kept: ["first"], error: /incompatible response format/ },
 ]) {
   test(`keeps only trustworthy translations from a batch with ${entry.name}`, async t => {
     const endpoint = await serve(t, (_request, response) => response.end(batch(entry.segments)));
@@ -347,15 +347,10 @@ test("the timeout covers the response body and does not cancel the caller", asyn
   t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
     const signal = init.signal;
     assert(signal);
-    return {
-      ok: true,
-      json() {
-        reading();
-        return new Promise((_resolve, reject) => {
-          signal.addEventListener("abort", () => reject(new Error("private response body")), { once: true });
-        });
-      },
-    };
+    return new Response(new ReadableStream({
+      start(body) { signal.addEventListener("abort", () => body.error(new Error("private response body")), { once: true }); },
+      pull() { reading(); },
+    }));
   });
   const endpoint = "https://example.org/v1/chat/completions";
   const pending = translateBatch(source, { ...settings, endpoint }, "", caller.signal);

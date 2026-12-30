@@ -34,6 +34,8 @@ Google Translate is the default. To use OpenAI or any service with a compatible 
 | `translationReview.model` | A model that the service offers |
 | `translationReview.apiKey` | Your key. Leave it empty if the service does not need one. |
 
+Translations appear paragraph by paragraph while the model writes, so long documents start showing results right away. Services that cannot stream still work.
+
 To keep translation off when VS Code starts, set `translationReview.automatic` to `false`.
 
 ## Privacy
