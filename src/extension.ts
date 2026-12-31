@@ -8,9 +8,12 @@ import { extendMarkdownIt, type Paragraph } from "./paragraphs";
 import { PreviewSources, type Snapshot } from "./previewSources";
 import { TranslationAuthenticationError } from "./translation";
 import { translateSegments } from "./translationBatches";
+import { TranslationCache, translationCacheKey, type CacheIdentity } from "./translationCache";
 import { registerTranslationControls, type TranslationControlState } from "./translationControls";
 
 type MarkdownExtension = { extendMarkdownIt(md: MarkdownIt): MarkdownIt };
+// Milliseconds between preview refreshes. A preview reload takes a few hundred milliseconds in VS Code.
+const REFRESH_INTERVAL = 1_000;
 type TranslationRequest = {
   document: vscode.TextDocument;
   version: number;
@@ -21,6 +24,7 @@ type TranslationRequest = {
 export function activate(context: vscode.ExtensionContext): MarkdownExtension {
   let disposed = false;
   const sources = new PreviewSources();
+  const cache = new TranslationCache(context.globalStorageUri?.fsPath);
   let automatic = false;
   try {
     automatic = userSetting("automatic");
@@ -33,6 +37,8 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
   let automaticTimer: NodeJS.Timeout | undefined;
   let refreshTimer: NodeJS.Timeout | undefined;
   let refreshedAt = 0;
+  let refreshPending = false;
+  let refreshQueued = false;
   let pending: "automatic" | "retry" | undefined;
 
   function activeDocument(): vscode.TextDocument | undefined {
@@ -79,19 +85,35 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
     }, 150);
   }
 
-  // Show the first translation at once, then combine the ones that arrive close together.
+  // The built-in preview reloads its entire webview on every refresh. Refreshing faster than it can reload leaves the
+  // preview blank until the updates stop, so wait between refreshes and show the first one at once.
   function scheduleRefresh(): void {
-    refreshTimer ??= setTimeout(refresh, Math.max(0, refreshedAt + 200 - Date.now()));
+    refreshQueued = true;
+    if (refreshTimer || refreshPending) return;
+    refreshTimer = setTimeout(refresh, Math.max(0, refreshedAt + REFRESH_INTERVAL - Date.now()));
   }
 
   function refresh(): void {
     clearTimeout(refreshTimer);
     refreshTimer = undefined;
-    refreshedAt = Date.now();
     if (disposed) return;
-    void vscode.commands.executeCommand("markdown.preview.refresh").then(undefined, () => {
-      void vscode.window.showErrorMessage("Could not refresh the built-in Markdown preview. Please reopen it.");
-    });
+    refreshQueued = false;
+    if (refreshPending) {
+      refreshQueued = true;
+      return;
+    }
+    refreshPending = true;
+    refreshedAt = Date.now();
+    void (async () => {
+      try {
+        await vscode.commands.executeCommand("markdown.preview.refresh");
+      } catch {
+        void vscode.window.showErrorMessage("Could not refresh the built-in Markdown preview. Please reopen it.");
+      } finally {
+        refreshPending = false;
+        if (refreshQueued) scheduleRefresh();
+      }
+    })();
   }
 
   function reset(): void {
@@ -136,15 +158,27 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
       return;
     }
     const settings = readSettings();
+    const identity: CacheIdentity = settings.source === "google"
+      ? { source: settings.source, targetLanguage: settings.targetLanguage }
+      : { source: settings.source, targetLanguage: settings.targetLanguage, endpoint: settings.endpoint.trim(), model: settings.model.trim() };
     const { findTargetLanguageTexts } = await import("./languageDetection.mjs");
     if (!isCurrent(request)) return;
     const skipped = findTargetLanguageTexts(source.paragraphs.map(item => item.text), settings.targetLanguage);
+    let reused = false;
     const paragraphs = source.paragraphs.filter(item => {
-      if (!skipped.has(item.text)) return !source.translations.has(item.id);
+      if (!skipped.has(item.text)) {
+        if (source.translations.has(item.id)) return false;
+        const translation = cache.get(translationCacheKey(item, identity));
+        if (translation === undefined) return true;
+        source.translations.set(item.id, translation);
+        reused = true;
+        return false;
+      }
       // An edit can change the detected language of a short heading, so drop a translation that no longer applies.
       if (source.translations.delete(item.id)) scheduleRefresh();
       return false;
     });
+    if (reused) scheduleRefresh();
     if (!paragraphs.length) {
       source.status = "complete";
       return;
@@ -165,13 +199,18 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
         if (token.isCancellationRequested) pause();
         if (!isCurrent(request)) return;
         let completed = 0;
+        const paragraphsById = new Map(source.paragraphs.map(item => [item.id, item]));
         progress.report({ message: `0 / ${total}` });
         const publish = (translations: ReadonlyMap<string, string>): void => {
           if (!isCurrent(request)) {
             controller.abort();
             return;
           }
-          for (const [id, text] of translations) source.translations.set(id, text);
+          for (const [id, text] of translations) {
+            source.translations.set(id, text);
+            const paragraph = paragraphsById.get(id);
+            if (paragraph) cache.set(translationCacheKey(paragraph, identity), text);
+          }
           completed += translations.size;
           progress.report({ increment: 100 * translations.size / total, message: `${completed} / ${total}` });
           scheduleRefresh();
@@ -274,6 +313,7 @@ export function activate(context: vscode.ExtensionContext): MarkdownExtension {
   void vscode.commands.executeCommand("setContext", "translationReview.automatic", automatic);
   context.subscriptions.push(
     sources,
+    cache,
     vscode.commands.registerCommand("translationReview.translate", value => setAutomatic(true, value)),
     vscode.commands.registerCommand("translationReview.disableAutomatic", () => setAutomatic(false)),
     vscode.commands.registerCommand("translationReview.retry", () => translate(undefined, true)),

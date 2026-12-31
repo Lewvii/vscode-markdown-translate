@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Translated paragraphs now appear in the preview while translation is running instead of staying blank until it finishes.
+- Translations are cached on disk, so reopening a document or restarting VS Code shows them without new requests.
+
 - AI translations appear paragraph by paragraph while the model is still writing. Services that cannot stream still work.
 - A long AI reply no longer times out while it keeps making progress.
 - The first translation shows up as soon as it is ready.

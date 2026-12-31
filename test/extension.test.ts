@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { createRequire } from "node:module";
@@ -58,6 +60,7 @@ type Extension = {
     subscriptions: Disposable[];
     extensionPath?: string;
     extension?: { packageJSON?: unknown };
+    globalStorageUri?: { fsPath: string };
   }): { extendMarkdownIt(md: MarkdownIt): MarkdownIt };
 };
 
@@ -99,8 +102,9 @@ class MarkdownString {
   appendMarkdown(markdown: string) { this.value += markdown; }
 }
 
-function preview(t: TestContext, automatic = true) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+function preview(t: TestContext, automatic = true, storage = mkdtempSync(join(tmpdir(), "translate-cache-"))) {
+  try { t.mock.timers.enable({ apis: ["setTimeout"] }); } catch { /* Already enabled for this test. */ }
+  t.after(() => rmSync(storage, { recursive: true, force: true }));
   const subscriptions: Disposable[] = [];
   const commands = new Map<string, () => Promise<void>>();
   const settings = new Map<string, unknown>([["automatic", automatic]]);
@@ -225,6 +229,7 @@ function preview(t: TestContext, automatic = true) {
     subscriptions,
     extensionPath: process.cwd(),
     extension: { packageJSON },
+    globalStorageUri: { fsPath: storage },
   }).extendMarkdownIt(new MarkdownIt());
   t.after(() => { for (const item of subscriptions) item.dispose(); });
 
@@ -238,6 +243,7 @@ function preview(t: TestContext, automatic = true) {
   }
   const statusBar = statusBars.get("translationReview.targetLanguage")!;
   return {
+    subscriptions,
     sent, errors, notices, statusBar, statusBars, openedSettings, quickPicks, render, focus,
     get refreshes() { return refreshes; },
     setResponse(handler: typeof respond) { respond = handler; },
@@ -336,7 +342,7 @@ test("enable and disable commands are idempotent, and disabling clears every tra
   assert.deepEqual(app.sent, ["Install"]);
 });
 
-test("reuses unchanged paragraphs that moved, and retranslates changed text or link targets", async t => {
+test("reuses unchanged paragraphs that moved, retranslates changed text and reuses cached text after a link target changes", async t => {
   const app = preview(t);
   const doc = app.open("Install\n\n[Guide](first.md)\n\nOld");
   await app.settle();
@@ -345,12 +351,12 @@ test("reuses unchanged paragraphs that moved, and retranslates changed text or l
   assert.doesNotMatch(updated, /译文 Old|译文 Guide/);
   assert.match(updated, /译文 Install/);
   await app.settle();
-  assert.deepEqual(app.sent, ["Install", "Guide", "Old", "New", "Guide"]);
+  assert.deepEqual(app.sent, ["Install", "Guide", "Old", "New"]);
   assert.match(app.render(doc), /href="second.md">译文 Guide/);
   app.configure("targetLanguage", "fr");
   assert.doesNotMatch(app.render(doc), /译文/);
   await app.settle();
-  assert.deepEqual(app.sent.slice(5), ["New", "Install", "Guide"]);
+  assert.deepEqual(app.sent.slice(4), ["New", "Install", "Guide"]);
 });
 
 test("switching previews cancels the old request, resumes on return and drops late results", async t => {
@@ -421,6 +427,36 @@ test("stays paused after the user cancels until a manual retry", async t => {
   assert.deepEqual(app.errors, []);
 });
 
+test("reuses cached translations after a document is closed and reopened", async t => {
+  const app = preview(t);
+  const doc = app.open("Hello world");
+  await app.settle();
+  assert.deepEqual(app.sent, ["Hello world"]);
+  app.close(doc);
+  const reopened = app.open("Hello world");
+  await app.settle();
+  assert.deepEqual(app.sent, ["Hello world"]);
+  assert.match(app.render(reopened), /译文 Hello world/);
+  app.configure("targetLanguage", "fr");
+  await app.settle();
+  assert.deepEqual(app.sent, ["Hello world", "Hello world"]);
+  assert.deepEqual(app.errors, []);
+});
+
+test("keeps cached translations on disk across extension restarts", async t => {
+  const storage = mkdtempSync(join(tmpdir(), "translate-cache-"));
+  const first = preview(t, true, storage);
+  first.open("Hello world");
+  await first.settle();
+  t.mock.timers.tick(1_000);
+  for (const item of first.subscriptions) item.dispose();
+  const second = preview(t, true, storage);
+  const doc = second.open("Hello world");
+  await second.settle();
+  assert.deepEqual(second.sent, []);
+  assert.match(second.render(doc), /译文 Hello world/);
+});
+
 test("refreshes the preview once for translations that finish close together", async t => {
   const app = preview(t);
   const doc = app.open("First\n\nSecond\n\nThird\n\nFourth");
@@ -429,6 +465,36 @@ test("refreshes the preview once for translations that finish close together", a
   assert.equal(app.sent.length, 4);
   assert.equal(app.refreshes, 1);
   assert.equal(app.render(doc).match(/译文/g)?.length, 4);
+});
+
+test("waits between preview refreshes so the preview can finish reloading", async t => {
+  const app = preview(t);
+  const releases: (() => void)[] = [];
+  app.setResponse(async text => {
+    await new Promise<void>(resolve => releases.push(resolve));
+    return Response.json([[[`译文 ${text}`]]]);
+  });
+  const doc = app.open("First\n\nSecond\n\nThird");
+  t.mock.timers.tick(200);
+  await setImmediate();
+  assert.equal(releases.length, 3);
+  releases.shift()!();
+  await setImmediate();
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(app.refreshes, 1);
+  releases.shift()!();
+  await setImmediate();
+  t.mock.timers.tick(500);
+  await setImmediate();
+  assert.equal(app.refreshes, 1);
+  t.mock.timers.tick(600);
+  await setImmediate();
+  assert.equal(app.refreshes, 2);
+  releases.shift()!();
+  await setImmediate();
+  assert.equal(app.refreshes, 3);
+  assert.equal(app.render(doc).match(/译文/g)?.length, 3);
 });
 
 test("follows a dynamic preview between files with the same name without a title or focus change", async t => {
@@ -455,7 +521,9 @@ test("keeps repeated paragraphs separate by position and never swaps their trans
   assert.match(app.render(doc), /译文1[\s\S]+译文2/);
   assert.doesNotMatch(app.edit(doc, "Same"), /译文/);
   await app.settle();
-  assert.match(app.render(doc), /译文3/);
+  assert.deepEqual(app.sent, ["Same", "Same"]);
+  assert.doesNotMatch(app.render(doc), /译文1/);
+  assert.match(app.render(doc), /译文2/);
 });
 
 for (const action of ["disabling", "editing", "closing", "changing settings"]) {

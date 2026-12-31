@@ -42,6 +42,8 @@ To keep translation off when VS Code starts, set `translationReview.automatic` t
 
 While translation is on, the text of the Markdown files you preview is sent to the selected service. Code, formulas and link addresses are not sent. Turn translation off before you preview confidential files.
 
+Finished translations are cached on your computer in the extension's global storage folder (`translations.json`), keyed by service, language, model and source text, so reopening a file or restarting VS Code needs no new requests. Delete that file to clear the cache.
+
 The API key is stored as plain text in your user settings. Clear it before you switch to another endpoint.
 
 ## If translation fails
